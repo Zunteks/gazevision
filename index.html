@@ -353,7 +353,7 @@ async function renderFrame(scheduleNext = true) {
     frameCount++;
     framesEl.textContent = String(frameCount);
     if (result.faceLandmarks && result.faceLandmarks.length) {
-      const faces = result.faceLandmarks.slice(0, 2);
+      const faces = result.faceLandmarks.slice(0, 2).sort((a,b) => a[1].x - b[1].x);
       const palette = ["#ff4f79", "#65e6d3"];
       const labels = [];
       const median = values => {
