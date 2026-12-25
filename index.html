@@ -767,9 +767,9 @@ async function prepareVideoSource(source, label, isRemote=false) {
     faceTemporarilyTracked = false;
     faceTracks = [null, null];
 
-    statusEl.textContent = `Видео загружено (${label}). Теперь можно обработать его целиком.`;
-    // Start the full pass automatically as soon as the selected video is ready.
-    exportBtn.click();
+    statusEl.textContent = `Видео загружено (${label}). Нажмите «Воспроизвести» для просмотра и анализа или «Обработать видео целиком» для экспорта.`;
+    // Do not start export automatically: keep the source video ready for
+    // playback and calibration immediately after loading.
   } catch (e) {
     console.error("Ошибка загрузки видео:", e);
     statusEl.textContent = e.message || "Не удалось загрузить видео.";
