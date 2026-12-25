@@ -910,18 +910,17 @@ playBtn.addEventListener("click", async () => {
   }
   try {
     if (!landmarker) {
-      statusEl.textContent = "Видео запускается. Подключаем локальный MediaPipe Face Mesh…";
-      try {
-        await initModel();
-      } catch (modelError) {
-        console.error("MediaPipe недоступен; запускаем видео без анализа:", modelError);
+      // Не заставляем пользователя ждать загрузку MediaPipe: сначала запускаем
+      // само видео, а распознавание подключаем параллельно в фоне.
+      statusEl.textContent = "Запускаем видео. Подключаем анализ лица в фоне…";
+      initModel().catch(modelError => {
+        console.error("MediaPipe недоступен; видео продолжит воспроизводиться без анализа:", modelError);
         faceEl.textContent = "Ошибка загрузки модели";
         gazeEl.textContent = "Анализ не запущен";
-        // Показываем настоящую причину, а не скрываем её за общим сообщением.
         const detail = modelError?.stack || modelError?.message || String(modelError);
-        diagnosticEl.textContent = "Подробная ошибка подключения Face Mesh: " + detail + (location.protocol === "file:" ? "\n\nПроверьте, что сайт опубликован через HTTPS и в нём есть папка mediapipe со всеми файлами пакета." : "");
-        statusEl.textContent = "Видео воспроизводится без анализа. Причина показана ниже.";
-      }
+        diagnosticEl.textContent = "Подробная ошибка подключения Face Mesh: " + detail + (location.protocol === "file:" ? "\\n\\nПроверьте, что сайт опубликован через HTTPS и в нём есть папка mediapipe со всеми файлами пакета." : "");
+        if (!video.paused) statusEl.textContent = "Видео воспроизводится без анализа. Причина показана ниже.";
+      });
     }
     const restartingFromBeginning = video.ended || video.currentTime < 0.05;
     if (restartingFromBeginning) {
@@ -955,8 +954,9 @@ playBtn.addEventListener("click", async () => {
     // Start one serialized render loop. renderFrame schedules the next frame
     // only after the current Face Mesh request has completed.
     renderFrame();
-    if (landmarker) statusEl.textContent = "Идёт анализ видео… оценка направления по радужкам и повороту головы.";
-    else statusEl.textContent = "Видео идёт без анализа. Подробности ошибки показаны ниже.";
+    statusEl.textContent = landmarker
+      ? "Идёт анализ видео… оценка направления по радужкам и повороту головы."
+      : "Видео воспроизводится. Подключаем анализ лица в фоне…";
   } catch (error) {
     console.error("Ошибка запуска:", error);
     statusEl.textContent = "Не удалось запустить видео: " + (error?.message || "проверьте формат файла и разрешения браузера.");
