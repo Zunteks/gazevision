@@ -62,11 +62,12 @@
       <div class="hint">Поддерживаются прямые ссылки на видеофайлы. Ссылки на страницы YouTube, соцсетей и других сайтов нельзя автоматически извлечь в браузере — подробности ниже.</div>
       <button id="play" disabled>▶ Воспроизвести</button>
       <button id="pause" class="secondary" disabled>Ⅱ Пауза</button>
-      <button id="export" class="secondary" disabled>Скачать видео с лучами</button>
+      <button id="export" class="secondary" disabled>Обработать видео целиком</button>
     </div>
     <div class="stage">
       <div id="placeholder" class="placeholder">Загрузите видео, на котором видно до двух лиц.<br>Для лучшего результата лицо должно быть хорошо освещено и не закрыто.</div>
       <video id="video" playsinline muted></video>
+      <video id="resultVideo" controls playsinline style="display:none;width:100%;max-height:70vh;background:#050811"></video>
       <canvas id="canvas"></canvas>
     </div>
     <div class="stats">
@@ -74,7 +75,10 @@
       <div class="stat"><small>Кадров обработано</small><strong id="frames">0</strong></div>
       <div class="stat"><small>Оценка направления взгляда</small><strong id="gaze">—</strong></div>
     </div>
+    <div style="margin-top:14px;background:#0d1527;border:1px solid var(--line);border-radius:999px;height:10px;overflow:hidden"><div id="progressBar" style="height:100%;width:0%;background:var(--accent);transition:width .15s"></div></div>
+    <p id="progressText" class="note">Обработка ещё не началась.</p>
     <p id="status" class="status">Выберите видеофайл, чтобы начать.</p>
+    <button id="downloadResult" class="secondary" style="display:none">Скачать готовое видео</button>
     <p id="diagnostic" class="note" style="color:#ffb6a8;overflow-wrap:anywhere" aria-live="polite"></p>
     <p class="note">Для каждого из двух людей отдельно первые 1,5 секунды используются как нейтральная отправная точка; специально смотреть на заданные точки не нужно. При взгляде прямо показываются маркеры у глаз, а не случайный луч вверх или вниз.</p>
     <p class="laser-note">Лазерный эффект: объёмное свечение, яркое ядро и мягкий ореол. Направление оценивается по положению радужек и повороту головы. Это приблизительная оценка, а не точное определение точки фиксации на экране.</p>
@@ -88,6 +92,10 @@ const chooseVideoBtn = document.getElementById("chooseVideo");
 const videoUrlInput = document.getElementById("videoUrl");
 const loadUrlBtn = document.getElementById("loadUrl");
 const video = document.getElementById("video");
+const resultVideo = document.getElementById("resultVideo");
+const progressBar = document.getElementById("progressBar");
+const progressText = document.getElementById("progressText");
+const downloadResultBtn = document.getElementById("downloadResult");
 const canvas = document.getElementById("canvas");
 const ctx = canvas.getContext("2d");
 const placeholder = document.getElementById("placeholder");
@@ -107,6 +115,7 @@ let lastVideoTime = -1;
 let recorder = null;
 let recordedChunks = [];
 let exporting = false;
+let processedBlobUrl = null;
 let calibrationSamples = [[], []];
 let gazeBaselines = [null, null];
 let smoothedGazes = [{ x: 0, y: 0 }, { x: 0, y: 0 }];
@@ -452,6 +461,11 @@ async function renderFrame(scheduleNext = true) {
         gazeEl.textContent = "Видео воспроизводится без анализа";
       }
   }
+  if (exporting && Number.isFinite(video.duration) && video.duration > 0) {
+    const pct = Math.min(100, Math.round(video.currentTime / video.duration * 100));
+    progressBar.style.width = pct + "%";
+    progressText.textContent = `Обработано ${pct}% · ${video.currentTime.toFixed(1)} из ${video.duration.toFixed(1)} сек. · кадров с визуализацией: ${frameCount}`;
+  }
   if (scheduleNext && !video.paused && !video.ended) rafId=requestAnimationFrame(renderFrame);
 }
 
@@ -512,6 +526,14 @@ async function prepareVideoSource(source, label, isRemote=false) {
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     placeholder.style.display = "none";
     video.style.display = "none";
+    resultVideo.pause();
+    resultVideo.style.display = "none";
+    canvas.style.display = "block";
+    downloadResultBtn.style.display = "none";
+    if (processedBlobUrl) { URL.revokeObjectURL(processedBlobUrl); processedBlobUrl = null; }
+    resultVideo.removeAttribute("src");
+    progressBar.style.width = "0%";
+    progressText.textContent = "Видео загружено. Нажмите «Обработать видео целиком».";
 
     playBtn.disabled = false;
     pauseBtn.disabled = false;
@@ -531,7 +553,7 @@ async function prepareVideoSource(source, label, isRemote=false) {
     cachedFaceLandmarks = [];
     faceTracks = [null, null];
 
-    statusEl.textContent = `Видео загружено (${label}). Нажмите «Воспроизвести».`;
+    statusEl.textContent = `Видео загружено (${label}). Теперь можно обработать его целиком.`;
   } catch (e) {
     console.error("Ошибка загрузки видео:", e);
     statusEl.textContent = e.message || "Не удалось загрузить видео.";
@@ -628,6 +650,14 @@ playBtn.addEventListener("click", async () => {
 });
 pauseBtn.addEventListener("click",()=>{video.pause();cancelAnimationFrame(rafId);statusEl.textContent="Воспроизведение приостановлено.";});
 
+downloadResultBtn.addEventListener("click", () => {
+  if (!processedBlobUrl) return;
+  const a = document.createElement("a");
+  a.href = processedBlobUrl;
+  a.download = "gazevision-processed.webm";
+  document.body.appendChild(a); a.click(); a.remove();
+});
+
 exportBtn.addEventListener("click", async () => {
   if (!video.src || exporting) return;
   if (!("MediaRecorder" in window) || !canvas.captureStream) {
@@ -649,7 +679,12 @@ exportBtn.addEventListener("click", async () => {
   exporting = true;
   exportBtn.disabled = true;
   recordedChunks = [];
-  statusEl.textContent = "Записываем видео с лазерной визуализацией…";
+  statusEl.textContent = "Полная обработка: анализируем видео от начала до конца. Не закрывайте страницу.";
+  progressBar.style.width = "0%";
+  progressText.textContent = "Подготовка первого кадра…";
+  resultVideo.style.display = "none";
+  canvas.style.display = "block";
+  downloadResultBtn.style.display = "none";
   const stream = canvas.captureStream(30);
   const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
     ? "video/webm;codecs=vp9"
@@ -674,17 +709,17 @@ exportBtn.addEventListener("click", async () => {
     };
     recorder.onstop = () => {
       const blob = new Blob(recordedChunks, { type: mime });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = "gazevision-analysis.webm";
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      if (processedBlobUrl) URL.revokeObjectURL(processedBlobUrl);
+      processedBlobUrl = URL.createObjectURL(blob);
+      resultVideo.src = processedBlobUrl;
+      resultVideo.style.display = "block";
+      canvas.style.display = "none";
+      downloadResultBtn.style.display = "inline-flex";
       exporting = false;
       exportBtn.disabled = false;
-      statusEl.textContent = "Экспорт готов: gazevision-analysis.webm (без звуковой дорожки).";
+      progressBar.style.width = "100%";
+      progressText.textContent = `Готово · обработано кадров: ${frameCount}`;
+      statusEl.textContent = "Полная обработка завершена. Ниже — готовое видео с лазерами.";
     };
 
     video.pause();
