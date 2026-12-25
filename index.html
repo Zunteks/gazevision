@@ -128,6 +128,7 @@ let lastAnalysisVideoTime = -1;
 let cachedFaceLandmarks = [];
 let lastGoodFaceLandmarks = [];
 let lastGoodFaceVideoTime = -1;
+let faceTemporarilyTracked = false;
 let faceTracks = [null, null];
 const CALIBRATION_FRAMES = 45;
 const SMOOTHING = 0.18;
@@ -431,18 +432,20 @@ async function renderFrame(scheduleNext = true) {
     ctx.drawImage(video,0,0,canvas.width,canvas.height);
 
     if (landmarker) {
-      let result = { faceLandmarks: cachedFaceLandmarks };
+      let result = { faceLandmarks: cachedFaceLandmarks, temporarilyTracked: faceTemporarilyTracked };
       // Run Face Mesh about 8 times per second; draw the video between detections.
       if (lastAnalysisVideoTime < 0 || video.currentTime - lastAnalysisVideoTime >= 0.12) {
       try {
         result = await landmarker.detectForVideo(video, Math.max(performance.now(), lastMediaPipeTimestamp + 1));
         cachedFaceLandmarks = result.faceLandmarks || [];
+        faceTemporarilyTracked = false;
         if (cachedFaceLandmarks.length) {
           lastGoodFaceLandmarks = cachedFaceLandmarks;
           lastGoodFaceVideoTime = video.currentTime;
         } else if (lastGoodFaceLandmarks.length && video.currentTime - lastGoodFaceVideoTime <= 0.45) {
           // Briefly bridge detector dropouts without pretending a fresh detection occurred.
           cachedFaceLandmarks = lastGoodFaceLandmarks;
+          faceTemporarilyTracked = true;
           result = { faceLandmarks: cachedFaceLandmarks, temporarilyTracked: true };
         }
         lastAnalysisVideoTime = video.currentTime;
@@ -640,6 +643,7 @@ async function prepareVideoSource(source, label, isRemote=false) {
     cachedFaceLandmarks = [];
     lastGoodFaceLandmarks = [];
     lastGoodFaceVideoTime = -1;
+    faceTemporarilyTracked = false;
     faceTracks = [null, null];
 
     statusEl.textContent = `Видео загружено (${label}). Теперь можно обработать его целиком.`;
