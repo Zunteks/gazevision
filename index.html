@@ -46,7 +46,7 @@
 <body>
 <main>
   <header>
-    <div><h1>Gaze<span>Vision</span></h1><div class="sub">Анализ направления взгляда на загруженном видео</div></div>
+    <div><h1>Gaze<span>Vision</span></h1><div class="sub">Одновременный приблизительный анализ взгляда двух людей</div></div>
     <div class="pill">Android · локальные ресурсы MediaPipe</div>
   </header>
 
@@ -65,7 +65,7 @@
       <button id="export" class="secondary" disabled>Скачать видео с лучами</button>
     </div>
     <div class="stage">
-      <div id="placeholder" class="placeholder">Загрузите видео, на котором видно лицо человека.<br>Для лучшего результата лицо должно быть хорошо освещено и не закрыто.</div>
+      <div id="placeholder" class="placeholder">Загрузите видео, на котором видно до двух лиц.<br>Для лучшего результата лицо должно быть хорошо освещено и не закрыто.</div>
       <video id="video" playsinline muted></video>
       <canvas id="canvas"></canvas>
     </div>
@@ -76,7 +76,7 @@
     </div>
     <p id="status" class="status">Выберите видеофайл, чтобы начать.</p>
     <p id="diagnostic" class="note" style="color:#ffb6a8;overflow-wrap:anywhere" aria-live="polite"></p>
-    <p class="note">Калибровка: после нажатия «Воспроизвести» первые 1,5 секунды смотрите прямо в камеру. Программа запоминает нейтральное положение глаз и сглаживает дрожание. При взгляде прямо показываются маркеры у глаз, а не случайный луч вверх или вниз.</p>
+    <p class="note">Для каждого из двух людей отдельно первые 1,5 секунды используются как нейтральная отправная точка; специально смотреть на заданные точки не нужно. При взгляде прямо показываются маркеры у глаз, а не случайный луч вверх или вниз.</p>
     <p class="laser-note">Лазерный эффект: объёмное свечение, яркое ядро и мягкий ореол. Направление оценивается по положению радужек и повороту головы. Это приблизительная оценка, а не точное определение точки фиксации на экране.</p>
     <p class="note"><strong>О ссылках:</strong> вставляйте прямой адрес видеофайла (например, MP4 или WebM). Обычная ссылка на страницу сайта не равна ссылке на сам видеофайл: браузер не позволяет этой странице произвольно скачивать видео с чужих сайтов из-за ограничений безопасности (CORS), авторизации и DRM. Для YouTube, TikTok и подобных сервисов понадобится отдельная серверная интеграция; текущая версия не обходит защиту и не скачивает видео с таких страниц. Видео по прямой ссылке обрабатывается в браузере, если хостинг разрешает воспроизведение и доступ к кадрам.</p>
   </section>
@@ -107,9 +107,9 @@ let lastVideoTime = -1;
 let recorder = null;
 let recordedChunks = [];
 let exporting = false;
-let calibrationSamples = [];
-let gazeBaseline = null;
-let smoothedGaze = { x: 0, y: 0 };
+let calibrationSamples = [[], []];
+let gazeBaselines = [null, null];
+let smoothedGazes = [{ x: 0, y: 0 }, { x: 0, y: 0 }];
 let calibrationStartTime = 0;
 let sourceObjectUrl = null;
 let lastMediaPipeTimestamp = 0;
@@ -142,7 +142,7 @@ async function initModel() {
   let mesh = null;
   const candidate = new window.FaceMesh({ locateFile: file => new URL(file, assetBase).href });
   candidate.setOptions({
-    maxNumFaces: 1,
+    maxNumFaces: 2,
     refineLandmarks: true,
     minDetectionConfidence: 0.35,
     minTrackingConfidence: 0.4
@@ -353,71 +353,71 @@ async function renderFrame(scheduleNext = true) {
     frameCount++;
     framesEl.textContent = String(frameCount);
     if (result.faceLandmarks && result.faceLandmarks.length) {
-      const p = result.faceLandmarks[0];
-      faceEl.textContent = `Обнаружено (${p.length} точек)`;
-      if (p.length < 478) {
-        gazeEl.textContent = "Глаза не определены";
-        statusEl.textContent = "Лицо найдено, но модель не вернула точки радужки. Проверьте загрузку актуальной модели.";
-        rafId = (!video.paused && !video.ended) ? requestAnimationFrame(renderFrame) : null;
-        return;
-      }
-      // MediaPipe Face Mesh: радужки 468–472 и 473–477.
-      // Контуры глаз используются для нормализации положения радужки.
-      const left = eyeGaze(p,[468,469,470,471,472],33,133,159,145);
-      const right = eyeGaze(p,[473,474,475,476,477],362,263,386,374);
-      const o1={x:left.center.x*canvas.width,y:left.center.y*canvas.height};
-      const o2={x:right.center.x*canvas.width,y:right.center.y*canvas.height};
-
-      // Первые 1,5 секунды: человек смотрит прямо в камеру для нейтральной калибровки.
-      const rawX = (left.x + right.x) / 2;
-      const rawY = (left.y + right.y) / 2;
-      const headPose = estimateHeadPose(p);
-      if (!gazeBaseline) {
-        calibrationSamples.push({x:rawX, y:rawY, hx:headPose.x, hy:headPose.y});
-        const calibrationElapsed = Math.max(0, video.currentTime - calibrationStartTime);
-        if (calibrationElapsed >= 1.5 && calibrationSamples.length >= 5) {
-          const median = values => {
-            const sorted = [...values].sort((a,b)=>a-b);
-            return sorted[Math.floor(sorted.length/2)];
-          };
-          gazeBaseline = {
-            x: median(calibrationSamples.map(v=>v.x)),
-            y: median(calibrationSamples.map(v=>v.y)),
-            hx: median(calibrationSamples.map(v=>v.hx)),
-            hy: median(calibrationSamples.map(v=>v.hy))
-          };
-          statusEl.textContent = "Калибровка завершена. Продолжаем анализ взгляда.";
-        } else {
-          statusEl.textContent = `Калибровка взгляда: ${Math.min(99, Math.round(calibrationElapsed / 1.5 * 100))}%. Смотрите прямо в камеру.`;
+      const faces = result.faceLandmarks.slice(0, 2);
+      const palette = ["#ff4f79", "#65e6d3"];
+      const labels = [];
+      const median = values => {
+        const sorted = [...values].sort((a,b)=>a-b);
+        return sorted[Math.floor(sorted.length/2)];
+      };
+      faces.forEach((p, faceIndex) => {
+        const color = palette[faceIndex];
+        faceEl.textContent = `Обнаружено людей: ${faces.length}`;
+        if (p.length < 478) {
+          labels.push(`Человек ${faceIndex+1}: глаза не определены`);
+          return;
         }
-      }
-
-      // Объединяем движение радужек с поворотом головы.
-      // Глазной компонент точнее для небольших движений, голова помогает
-      // распознавать крупные повороты влево/вправо и вверх/вниз.
-      const target = gazeBaseline
-        ? {
-            x:(rawX-gazeBaseline.x)*1.7 + (headPose.x-gazeBaseline.hx)*2.8,
-            y:(rawY-gazeBaseline.y)*1.7 + (headPose.y-gazeBaseline.hy)*2.4
+        const left = eyeGaze(p,[468,469,470,471,472],33,133,159,145);
+        const right = eyeGaze(p,[473,474,475,476,477],362,263,386,374);
+        const o1={x:left.center.x*canvas.width,y:left.center.y*canvas.height};
+        const o2={x:right.center.x*canvas.width,y:right.center.y*canvas.height};
+        const rawX = (left.x + right.x) / 2;
+        const rawY = (left.y + right.y) / 2;
+        const headPose = estimateHeadPose(p);
+        if (!gazeBaselines[faceIndex]) {
+          calibrationSamples[faceIndex].push({x:rawX, y:rawY, hx:headPose.x, hy:headPose.y});
+          const elapsed = Math.max(0, video.currentTime - calibrationStartTime);
+          if (elapsed >= 1.5 && calibrationSamples[faceIndex].length >= 5) {
+            gazeBaselines[faceIndex] = {
+              x: median(calibrationSamples[faceIndex].map(v=>v.x)),
+              y: median(calibrationSamples[faceIndex].map(v=>v.y)),
+              hx: median(calibrationSamples[faceIndex].map(v=>v.hx)),
+              hy: median(calibrationSamples[faceIndex].map(v=>v.hy))
+            };
           }
-        : {x:0,y:0};
-      target.x = Math.max(-1,Math.min(1,target.x));
-      target.y = Math.max(-1,Math.min(1,target.y));
-      smoothedGaze.x += (target.x-smoothedGaze.x)*SMOOTHING;
-      smoothedGaze.y += (target.y-smoothedGaze.y)*SMOOTHING;
-
-      drawRay(o1,smoothedGaze,"#ff4f79",0);
-      drawRay(o2,smoothedGaze,"#65e6d3",1);
-      const avgX=smoothedGaze.x, avgY=smoothedGaze.y;
-      const horizontal = avgX < -DEAD_ZONE ? "влево" : avgX > DEAD_ZONE ? "вправо" : "по центру";
-      const vertical = avgY < -DEAD_ZONE ? "вверх" : avgY > DEAD_ZONE ? "вниз" : "по центру";
-      gazeEl.textContent = gazeBaseline ? horizontal + " / " + vertical : "Калибровка…";
-      // Точки расположения глаз
-      [o1,o2].forEach((o,i)=>{ctx.fillStyle=i===0?"#ff4f79":"#65e6d3";ctx.beginPath();ctx.arc(o.x,o.y,Math.max(3,canvas.width/250),0,Math.PI*2);ctx.fill();});
-      } else {
-        faceEl.textContent = "Не найдено";
-        gazeEl.textContent = "—";
-      }
+        }
+        const baseline = gazeBaselines[faceIndex];
+        const target = baseline
+          ? {
+              x:(rawX-baseline.x)*1.7 + (headPose.x-baseline.hx)*2.8,
+              y:(rawY-baseline.y)*1.7 + (headPose.y-baseline.hy)*2.4
+            }
+          : {x:0,y:0};
+        target.x = Math.max(-1,Math.min(1,target.x));
+        target.y = Math.max(-1,Math.min(1,target.y));
+        const smooth = smoothedGazes[faceIndex];
+        smooth.x += (target.x-smooth.x)*SMOOTHING;
+        smooth.y += (target.y-smooth.y)*SMOOTHING;
+        drawRay(o1,smooth,color,faceIndex*2);
+        drawRay(o2,smooth,color,faceIndex*2+1);
+        [o1,o2].forEach(o=>{
+          ctx.fillStyle=color;
+          ctx.beginPath();
+          ctx.arc(o.x,o.y,Math.max(3,canvas.width/250),0,Math.PI*2);
+          ctx.fill();
+        });
+        const horizontal = smooth.x < -DEAD_ZONE ? "влево" : smooth.x > DEAD_ZONE ? "вправо" : "по центру";
+        const vertical = smooth.y < -DEAD_ZONE ? "вверх" : smooth.y > DEAD_ZONE ? "вниз" : "по центру";
+        labels.push(`Человек ${faceIndex+1}: ${baseline ? horizontal + " / " + vertical : "калибровка"}`);
+      });
+      gazeEl.textContent = labels.join(" · ");
+      statusEl.textContent = faces.length === 2
+        ? "Анализируются оба человека отдельно. Направление взгляда приблизительное."
+        : "Анализируется один человек. Направление взгляда приблизительное.";
+    } else {
+      faceEl.textContent = "Лица не найдены";
+      gazeEl.textContent = "—";
+    }
       } else {
         faceEl.textContent = "Face Mesh не загружен";
         gazeEl.textContent = "Видео воспроизводится без анализа";
@@ -491,9 +491,9 @@ async function prepareVideoSource(source, label, isRemote=false) {
     framesEl.textContent = "0";
     faceEl.textContent = "Ожидание анализа";
     gazeEl.textContent = "—";
-    calibrationSamples = [];
-    gazeBaseline = null;
-    smoothedGaze = {x:0, y:0};
+    calibrationSamples = [[], []];
+    gazeBaselines = [null, null];
+    smoothedGazes = [{x:0,y:0},{x:0,y:0}];
     calibrationStartTime = 0;
     lastVideoTime = -1;
     lastMediaPipeTimestamp = 0;
@@ -576,8 +576,8 @@ playBtn.addEventListener("click", async () => {
         statusEl.textContent = "Видео воспроизводится без анализа. Причина показана ниже.";
       }
     }
-    if (!gazeBaseline) {
-      calibrationSamples = [];
+    if (gazeBaselines.every(value => !value)) {
+      calibrationSamples = [[], []];
       calibrationStartTime = video.currentTime;
     }
     await video.play();
@@ -650,9 +650,9 @@ exportBtn.addEventListener("click", async () => {
     });
     frameCount = 0;
     framesEl.textContent = "0";
-    calibrationSamples = [];
-    gazeBaseline = null;
-    smoothedGaze = { x: 0, y: 0 };
+    calibrationSamples = [[], []];
+    gazeBaselines = [null, null];
+    smoothedGazes = [{x:0,y:0},{x:0,y:0}];
     calibrationStartTime = 0;
     lastVideoTime = -1;
 
