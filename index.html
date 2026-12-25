@@ -147,8 +147,8 @@ async function initModel() {
   candidate.setOptions({
     maxNumFaces: 2,
     refineLandmarks: true,
-    minDetectionConfidence: 0.25,
-    minTrackingConfidence: 0.3
+    minDetectionConfidence: 0.5,
+    minTrackingConfidence: 0.5
   });
   // Legacy Face Mesh fetches WASM/data on the first send(); keep the instance
   // and surface any initialization failure from the first analyzed frame.
@@ -169,7 +169,7 @@ async function initModel() {
   }
   landmarker = {
     detectForVideo: async sourceVideo => {
-      const maxSide = 640;
+      const maxSide = 960;
       const scale = Math.min(1, maxSide / Math.max(sourceVideo.videoWidth, sourceVideo.videoHeight));
       const w = Math.max(1, Math.round(sourceVideo.videoWidth * scale));
       const h = Math.max(1, Math.round(sourceVideo.videoHeight * scale));
@@ -406,20 +406,20 @@ async function renderFrame(scheduleNext = true) {
         if (!gazeBaselines[trackIndex]) {
           calibrationSamples[trackIndex].push({x:rawX, y:rawY, hx:headPose.x, hy:headPose.y});
           const elapsed = Math.max(0, video.currentTime - calibrationStartTime);
-          if (elapsed >= 1.5 && calibrationSamples[faceIndex].length >= 5) {
-            gazeBaselines[faceIndex] = {
-              x: median(calibrationSamples[faceIndex].map(v=>v.x)),
-              y: median(calibrationSamples[faceIndex].map(v=>v.y)),
-              hx: median(calibrationSamples[faceIndex].map(v=>v.hx)),
-              hy: median(calibrationSamples[faceIndex].map(v=>v.hy))
+          if (elapsed >= 2.0 && calibrationSamples[trackIndex].length >= 8) {
+            gazeBaselines[trackIndex] = {
+              x: median(calibrationSamples[trackIndex].map(v=>v.x)),
+              y: median(calibrationSamples[trackIndex].map(v=>v.y)),
+              hx: median(calibrationSamples[trackIndex].map(v=>v.hx)),
+              hy: median(calibrationSamples[trackIndex].map(v=>v.hy))
             };
           }
         }
-        const baseline = gazeBaselines[faceIndex];
+        const baseline = gazeBaselines[trackIndex];
         const target = baseline
           ? {
-              x:(rawX-baseline.x)*1.7 + (headPose.x-baseline.hx)*2.8,
-              y:(rawY-baseline.y)*1.7 + (headPose.y-baseline.hy)*2.4
+              x:(rawX-baseline.x)*2.0 + (headPose.x-baseline.hx)*0.8,
+              y:(rawY-baseline.y)*2.0 + (headPose.y-baseline.hy)*0.8
             }
           : {x:0,y:0};
         target.x = Math.max(-1,Math.min(1,target.x));
