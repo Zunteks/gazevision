@@ -299,7 +299,8 @@ async function initModelOnce() {
       // If the selected person leaves frame, show no face instead of switching
       // to another person. The identity lock lasts until a new video is loaded.
       return {faceLandmarks:faces.slice(0,1),locked:!!lockedFace,missed:missedLockedFrames};
-    }
+    },
+    resetTracking: () => { lockedFace=null; missedLockedFrames=0; }
   };
   lastMediaPipeTimestamp = 0;
   statusEl.textContent = "MediaPipe Face Mesh подключён. Анализ лица и радужек готов.";
@@ -672,6 +673,7 @@ async function prepareVideoSource(source, label, isRemote=false) {
   // Сначала открываем и декодируем само видео. Модель анализа не должна
   // блокировать предварительную загрузку и показ выбранного файла.
   video.pause();
+  landmarker?.resetTracking?.();
   cancelAnimationFrame(rafId);
   rafId = null;
   calibrationPoints = []; calibratedMapping = null; smoothedCalibratedPoint = null; calibrationMode = false; latestGazeFeatures = null;
@@ -935,6 +937,7 @@ exportBtn.addEventListener("click", async () => {
 
     video.pause();
     video.currentTime = 0;
+    landmarker?.resetTracking?.();
     await new Promise(resolve => {
       if (video.readyState >= 2) resolve();
       else video.addEventListener("loadeddata", resolve, { once: true });
