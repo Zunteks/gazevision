@@ -113,6 +113,8 @@ let smoothedGazes = [{ x: 0, y: 0 }, { x: 0, y: 0 }];
 let calibrationStartTime = 0;
 let sourceObjectUrl = null;
 let lastMediaPipeTimestamp = 0;
+let lastAnalysisVideoTime = -1;
+let cachedFaceLandmarks = [];
 const CALIBRATION_FRAMES = 45;
 const SMOOTHING = 0.18;
 const DEAD_ZONE = 0.12;
@@ -159,7 +161,7 @@ async function initModel() {
   const analysisCtx = analysisCanvas.getContext("2d", { alpha: false, desynchronized: true });
   landmarker = {
     detectForVideo: async sourceVideo => {
-      const maxSide = 960;
+      const maxSide = 640;
       const scale = Math.min(1, maxSide / Math.max(sourceVideo.videoWidth, sourceVideo.videoHeight));
       const w = Math.max(1, Math.round(sourceVideo.videoWidth * scale));
       const h = Math.max(1, Math.round(sourceVideo.videoHeight * scale));
@@ -169,14 +171,7 @@ async function initModel() {
       }
       analysisCtx.drawImage(sourceVideo, 0, 0, w, h);
       await mesh.send({ image: analysisCanvas });
-      let faces = latestResults.multiFaceLandmarks || [];
-      // If the face is small or distant, retry once with the original-resolution
-      // video frame rather than silently reporting "not found".
-      if (!faces.length && (sourceVideo.videoWidth > w || sourceVideo.videoHeight > h)) {
-        await mesh.send({ image: sourceVideo });
-        faces = latestResults.multiFaceLandmarks || [];
-      }
-      return { faceLandmarks: faces };
+      return { faceLandmarks: latestResults.multiFaceLandmarks || [] };
     }
   };
   lastMediaPipeTimestamp = 0;
@@ -340,16 +335,22 @@ async function renderFrame(scheduleNext = true) {
     ctx.drawImage(video,0,0,canvas.width,canvas.height);
 
     if (landmarker) {
-      let result;
+      let result = { faceLandmarks: cachedFaceLandmarks };
+      // Run Face Mesh about 8 times per second; draw the video between detections.
+      if (lastAnalysisVideoTime < 0 || video.currentTime - lastAnalysisVideoTime >= 0.12) {
       try {
         result = await landmarker.detectForVideo(video, Math.max(performance.now(), lastMediaPipeTimestamp + 1));
-      lastMediaPipeTimestamp = performance.now();
+        cachedFaceLandmarks = result.faceLandmarks || [];
+        lastAnalysisVideoTime = video.currentTime;
+        lastMediaPipeTimestamp = performance.now();
     } catch (e) {
       console.error("Ошибка анализа кадра:", e);
       statusEl.textContent = "Ошибка анализа кадра: " + (e?.message || "неизвестная ошибка");
       rafId = (!video.paused && !video.ended) ? requestAnimationFrame(renderFrame) : null;
       return;
     }
+      }
+      result = { faceLandmarks: cachedFaceLandmarks };
     frameCount++;
     framesEl.textContent = String(frameCount);
     if (result.faceLandmarks && result.faceLandmarks.length) {
@@ -497,6 +498,8 @@ async function prepareVideoSource(source, label, isRemote=false) {
     calibrationStartTime = 0;
     lastVideoTime = -1;
     lastMediaPipeTimestamp = 0;
+    lastAnalysisVideoTime = -1;
+    cachedFaceLandmarks = [];
 
     statusEl.textContent = `Видео загружено (${label}). Нажмите «Воспроизвести».`;
   } catch (e) {
