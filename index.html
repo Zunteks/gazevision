@@ -1,0 +1,640 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GazeVision — анализ взгляда в видео</title>
+  <style>
+    :root { color-scheme: dark; --bg:#0b1020; --panel:#141c30; --line:#283550; --muted:#9eabc4; --text:#edf3ff; --accent:#65e6d3; }
+    * { box-sizing:border-box }
+    body { margin:0; font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif; background:radial-gradient(circle at 15% 0%,#1a2a46 0,transparent 36%),var(--bg); color:var(--text); }
+    main { max-width:1100px; margin:auto; padding:32px 20px 56px; }
+    header { display:flex; justify-content:space-between; align-items:center; gap:20px; margin-bottom:24px; }
+    h1 { margin:0; font-size:clamp(28px,5vw,42px); letter-spacing:-1px; }
+    h1 span { color:var(--accent) }
+    .sub { color:var(--muted); margin-top:5px }
+    .pill { border:1px solid #326b68; color:var(--accent); border-radius:999px; padding:6px 12px; font-size:12px; white-space:nowrap; }
+    .panel { background:rgba(20,28,48,.92); border:1px solid var(--line); border-radius:18px; padding:20px; box-shadow:0 18px 50px #0004; }
+    .controls { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin-bottom:18px; }
+    input[type=file] { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
+    .file-picker { display:inline-flex; align-items:center; justify-content:center; gap:9px; min-height:44px; padding:11px 17px; border-radius:11px; background:var(--accent); color:#062321; font-weight:750; cursor:pointer; }
+    .file-picker:hover { filter:brightness(1.08); }
+    .file-picker:focus-within, .file-picker:focus-visible { outline:2px solid #fff; outline-offset:3px; }
+    .file-help { width:100%; color:var(--muted); font-size:12px; margin-top:-7px; }
+    .url-row { display:flex; flex-wrap:wrap; gap:10px; width:100%; margin-top:4px; }
+    .url-row input { flex:1 1 360px; min-width:220px; padding:11px 13px; border-radius:10px; border:1px solid #3a4b68; background:#0d1527; color:var(--text); }
+    .hint { width:100%; color:var(--muted); font-size:12px; margin-top:-4px; }
+    button { border:0; border-radius:10px; padding:10px 16px; background:var(--accent); color:#062321; font-weight:700; cursor:pointer; }
+    button.secondary { background:#273650; color:var(--text); border:1px solid #3a4b68; }
+    button:disabled { opacity:.45; cursor:not-allowed; }
+    .stage { position:relative; width:100%; background:#050811; border:1px solid var(--line); border-radius:14px; overflow:hidden; min-height:220px; display:grid; place-items:center; }
+    video { display:none; }
+    canvas { display:block; width:100%; height:auto; max-height:70vh; object-fit:contain; }
+    .placeholder { color:var(--muted); text-align:center; padding:50px 20px; }
+    .stats { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-top:16px; }
+    .stat { background:#0d1527; border:1px solid var(--line); border-radius:12px; padding:13px; }
+    .stat small { display:block; color:var(--muted); }
+    .stat strong { display:block; margin-top:4px; font-size:18px; }
+    .note { margin-top:18px; color:var(--muted); font-size:13px; }
+    .status { color:var(--accent); min-height:22px; }
+    .laser-note { color:#b9c9e8; font-size:12px; margin:8px 0 0; }
+    button:focus-visible, input:focus-visible { outline:2px solid #fff; outline-offset:3px; }
+    @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+    @media(max-width:650px){ header{align-items:flex-start; flex-direction:column}.stats{grid-template-columns:1fr} }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>Gaze<span>Vision</span></h1><div class="sub">Анализ направления взгляда на загруженном видео</div></div>
+    <div class="pill">Android · локальные ресурсы MediaPipe</div>
+  </header>
+
+  <section class="panel">
+    <div class="controls">
+      <button id="chooseVideo" class="file-picker" type="button">📁 Загрузить видео</button>
+      <input id="file" type="file" accept="video/*">
+      <div class="file-help">Нажмите «Загрузить видео», чтобы сразу открыть системную галерею или выбор видео на устройстве.</div>
+      <div class="url-row">
+        <input id="videoUrl" type="url" placeholder="Вставьте прямую ссылку на видео (https://…/video.mp4)">
+        <button id="loadUrl" class="secondary">Загрузить по ссылке</button>
+      </div>
+      <div class="hint">Поддерживаются прямые ссылки на видеофайлы. Ссылки на страницы YouTube, соцсетей и других сайтов нельзя автоматически извлечь в браузере — подробности ниже.</div>
+      <button id="play" disabled>▶ Воспроизвести</button>
+      <button id="pause" class="secondary" disabled>Ⅱ Пауза</button>
+      <button id="export" class="secondary" disabled>Скачать видео с лучами</button>
+    </div>
+    <div class="stage">
+      <div id="placeholder" class="placeholder">Загрузите видео, на котором видно лицо человека.<br>Для лучшего результата лицо должно быть хорошо освещено и не закрыто.</div>
+      <video id="video" playsinline muted></video>
+      <canvas id="canvas"></canvas>
+    </div>
+    <div class="stats">
+      <div class="stat"><small>Обнаружение лица</small><strong id="face">Ожидание видео</strong></div>
+      <div class="stat"><small>Кадров обработано</small><strong id="frames">0</strong></div>
+      <div class="stat"><small>Положение взгляда</small><strong id="gaze">—</strong></div>
+    </div>
+    <p id="status" class="status">Выберите видеофайл, чтобы начать.</p>
+    <p id="diagnostic" class="note" style="color:#ffb6a8;overflow-wrap:anywhere" aria-live="polite"></p>
+    <p class="note">Калибровка: после нажатия «Воспроизвести» первые 1,5 секунды смотрите прямо в камеру. Программа запоминает нейтральное положение глаз и сглаживает дрожание. При взгляде прямо показываются маркеры у глаз, а не случайный луч вверх или вниз.</p>
+    <p class="laser-note">Лазерный эффект: объёмное свечение, яркое ядро и мягкий ореол. Это визуализация оценённого направления взгляда, а не измерение точки фокусировки в 3D-пространстве.</p>
+    <p class="note"><strong>О ссылках:</strong> вставляйте прямой адрес видеофайла (например, MP4 или WebM). Обычная ссылка на страницу сайта не равна ссылке на сам видеофайл: браузер не позволяет этой странице произвольно скачивать видео с чужих сайтов из-за ограничений безопасности (CORS), авторизации и DRM. Для YouTube, TikTok и подобных сервисов понадобится отдельная серверная интеграция; текущая версия не обходит защиту и не скачивает видео с таких страниц. Видео по прямой ссылке обрабатывается в браузере, если хостинг разрешает воспроизведение и доступ к кадрам.</p>
+  </section>
+</main>
+
+<script type="module">
+const fileInput = document.getElementById("file");
+const chooseVideoBtn = document.getElementById("chooseVideo");
+const videoUrlInput = document.getElementById("videoUrl");
+const loadUrlBtn = document.getElementById("loadUrl");
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+const placeholder = document.getElementById("placeholder");
+const playBtn = document.getElementById("play");
+const pauseBtn = document.getElementById("pause");
+const exportBtn = document.getElementById("export");
+const statusEl = document.getElementById("status");
+const diagnosticEl = document.getElementById("diagnostic");
+const faceEl = document.getElementById("face");
+const framesEl = document.getElementById("frames");
+const gazeEl = document.getElementById("gaze");
+
+let landmarker = null;
+let frameCount = 0;
+let rafId = null;
+let lastVideoTime = -1;
+let recorder = null;
+let recordedChunks = [];
+let exporting = false;
+let calibrationSamples = [];
+let gazeBaseline = null;
+let smoothedGaze = { x: 0, y: 0 };
+let calibrationStartTime = 0;
+let sourceObjectUrl = null;
+let lastMediaPipeTimestamp = 0;
+const CALIBRATION_FRAMES = 45;
+const SMOOTHING = 0.18;
+const DEAD_ZONE = 0.12;
+
+async function initModel() {
+  diagnosticEl.textContent = "";
+  statusEl.textContent = "Подключаем локальный MediaPipe Face Mesh…";
+  if (location.protocol === "file:") {
+    diagnosticEl.textContent = "Эта сборка рассчитана на публикацию через HTTPS: файлы MediaPipe должны находиться в папке mediapipe рядом со страницей.";
+  }
+  // All MediaPipe assets are served from this site (same origin), not from a CDN.
+  const assetBase = new URL("./mediapipe/", document.baseURI).href;
+  const scriptUrl = new URL("face_mesh.js", assetBase).href;
+  if (!window.FaceMesh) {
+    await new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = scriptUrl;
+      script.async = true;
+      script.onload = () => window.FaceMesh ? resolve() : reject(new Error("face_mesh.js загрузился, но FaceMesh не найден"));
+      script.onerror = () => reject(new Error("Не удалось загрузить локальный файл " + scriptUrl + ". Проверьте публикацию папки mediapipe."));
+      document.head.appendChild(script);
+    });
+  }
+  if (!window.FaceMesh) throw new Error("MediaPipe Face Mesh не найден после загрузки локального скрипта.");
+
+  statusEl.textContent = "Загружаем локальные файлы Face Mesh…";
+  let mesh = null;
+  const candidate = new window.FaceMesh({ locateFile: file => new URL(file, assetBase).href });
+  candidate.setOptions({
+    maxNumFaces: 1,
+    refineLandmarks: true,
+    minDetectionConfidence: 0.5,
+    minTrackingConfidence: 0.5
+  });
+  // Legacy Face Mesh fetches WASM/data on the first send(); keep the instance
+  // and surface any initialization failure from the first analyzed frame.
+  mesh = candidate;
+
+  let latestResults = { multiFaceLandmarks: [] };
+  mesh.onResults(results => { latestResults = results; });
+  landmarker = {
+    detectForVideo: async sourceVideo => {
+      await mesh.send({ image: sourceVideo });
+      return { faceLandmarks: latestResults.multiFaceLandmarks || [] };
+    }
+  };
+  lastMediaPipeTimestamp = 0;
+  statusEl.textContent = "MediaPipe Face Mesh подключён. Анализ лица и радужек готов.";
+  return true;
+}
+
+function eyeGaze(pts, irisIds, cornerA, cornerB, upperId, lowerId) {
+  const iris = irisIds.map(i => pts[i]);
+  const cx = iris.reduce((s,p)=>s+p.x,0)/iris.length;
+  const cy = iris.reduce((s,p)=>s+p.y,0)/iris.length;
+  const a = pts[cornerA], b = pts[cornerB], up = pts[upperId], low = pts[lowerId];
+  const minX = Math.min(a.x,b.x), maxX = Math.max(a.x,b.x);
+  const minY = Math.min(up.y,low.y), maxY = Math.max(up.y,low.y);
+  const nx = Math.max(0,Math.min(1,(cx-minX)/(maxX-minX || 1)));
+  const ny = Math.max(0,Math.min(1,(cy-minY)/(maxY-minY || 1)));
+  return { x: (nx-.5)*2, y: (ny-.5)*2, center:{x:(a.x+b.x)/2,y:(up.y+low.y)/2} };
+}
+
+function drawRay(origin, gaze, color, eyeIndex = 0) {
+  // Многослойный луч: широкий рассеянный объём, цветная оболочка и белое ядро.
+  // Направление остаётся двумерной оценкой по положению радужки.
+  const mag = Math.hypot(gaze.x, gaze.y);
+  const scale = Math.max(1, canvas.width / 900);
+  const coreWidth = Math.max(1.6, canvas.width / 520);
+  const haloWidth = coreWidth * 8;
+
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  if (mag < DEAD_ZONE) {
+    const r = Math.max(7, canvas.width / 105);
+    const pulse = 1 + Math.sin(performance.now() / 180) * 0.06;
+    const glow = ctx.createRadialGradient(origin.x, origin.y, 0, origin.x, origin.y, r * 2.8);
+    glow.addColorStop(0, "rgba(255,255,255,.95)");
+    glow.addColorStop(.18, color + "cc");
+    glow.addColorStop(1, color + "00");
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(origin.x, origin.y, r * 2.8 * pulse, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = Math.max(2, scale * 2);
+    ctx.beginPath();
+    ctx.arc(origin.x, origin.y, r * pulse, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+
+  const ux = gaze.x / mag;
+  const uy = gaze.y / mag;
+  const length = Math.min(canvas.width, canvas.height) * (0.30 + 0.12 * Math.min(1, mag));
+  const x2 = Math.max(0, Math.min(canvas.width, origin.x + ux * length));
+  const y2 = Math.max(0, Math.min(canvas.height, origin.y + uy * length));
+  const dx = x2 - origin.x, dy = y2 - origin.y;
+  const beamLength = Math.hypot(dx, dy);
+  const px = -dy / (beamLength || 1), py = dx / (beamLength || 1);
+  const spread = Math.max(5, canvas.width * 0.012);
+  const tipSpread = Math.max(1.2, spread * 0.12);
+  const shimmer = Math.sin(performance.now() / 95 + eyeIndex * 1.7) * 0.8;
+
+  // Широкая полупрозрачная оболочка сужается к дальней точке.
+  const grad = ctx.createLinearGradient(origin.x, origin.y, x2, y2);
+  grad.addColorStop(0, color + "05");
+  grad.addColorStop(.12, color + "35");
+  grad.addColorStop(.72, color + "20");
+  grad.addColorStop(1, color + "08");
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(origin.x + px * spread * .28, origin.y + py * spread * .28);
+  ctx.lineTo(x2 + px * tipSpread, y2 + py * tipSpread);
+  ctx.lineTo(x2 - px * tipSpread, y2 - py * tipSpread);
+  ctx.lineTo(origin.x - px * spread * .28, origin.y - py * spread * .28);
+  ctx.closePath();
+  ctx.fill();
+
+  // Мягкий внешний ореол.
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 28 * scale;
+  ctx.strokeStyle = color + "55";
+  ctx.lineWidth = haloWidth;
+  ctx.beginPath();
+  ctx.moveTo(origin.x, origin.y);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+
+  // Цветная плотная оболочка.
+  ctx.shadowBlur = 17 * scale;
+  ctx.strokeStyle = color + "cc";
+  ctx.lineWidth = coreWidth * 3.2;
+  ctx.beginPath();
+  ctx.moveTo(origin.x, origin.y);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+
+  // Белое горячее ядро лазера.
+  ctx.shadowBlur = 10 * scale;
+  ctx.strokeStyle = "rgba(255,255,255,.96)";
+  ctx.lineWidth = coreWidth;
+  ctx.beginPath();
+  ctx.moveTo(origin.x + px * shimmer, origin.y + py * shimmer);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+
+  // Светящаяся линза в конце луча.
+  const endRadius = Math.max(5, canvas.width / 115);
+  const endGlow = ctx.createRadialGradient(x2, y2, 0, x2, y2, endRadius * 2.8);
+  endGlow.addColorStop(0, "rgba(255,255,255,1)");
+  endGlow.addColorStop(.16, color);
+  endGlow.addColorStop(.52, color + "88");
+  endGlow.addColorStop(1, color + "00");
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = endGlow;
+  ctx.beginPath();
+  ctx.arc(x2, y2, endRadius * 2.8, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,.9)";
+  ctx.lineWidth = Math.max(1, coreWidth * .65);
+  ctx.beginPath();
+  ctx.arc(x2, y2, endRadius * .55, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Источник луча — яркая точка у глаза.
+  const sourceGlow = ctx.createRadialGradient(origin.x, origin.y, 0, origin.x, origin.y, endRadius * 1.8);
+  sourceGlow.addColorStop(0, "rgba(255,255,255,1)");
+  sourceGlow.addColorStop(.25, color);
+  sourceGlow.addColorStop(1, color + "00");
+  ctx.fillStyle = sourceGlow;
+  ctx.beginPath();
+  ctx.arc(origin.x, origin.y, endRadius * 1.8, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+async function renderFrame(scheduleNext = true) {
+  if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+    }
+    // Кадр всегда отображается, даже если модель распознавания пока не загрузилась.
+    ctx.drawImage(video,0,0,canvas.width,canvas.height);
+
+    if (landmarker) {
+      let result;
+      try {
+        result = await landmarker.detectForVideo(video, Math.max(performance.now(), lastMediaPipeTimestamp + 1));
+      lastMediaPipeTimestamp = performance.now();
+    } catch (e) {
+      console.error("Ошибка анализа кадра:", e);
+      statusEl.textContent = "Ошибка анализа кадра: " + (e?.message || "неизвестная ошибка");
+      rafId = (!video.paused && !video.ended) ? requestAnimationFrame(renderFrame) : null;
+      return;
+    }
+    frameCount++;
+    framesEl.textContent = String(frameCount);
+    if (result.faceLandmarks && result.faceLandmarks.length) {
+      const p = result.faceLandmarks[0];
+      faceEl.textContent = `Обнаружено (${p.length} точек)`;
+      if (p.length < 478) {
+        gazeEl.textContent = "Глаза не определены";
+        statusEl.textContent = "Лицо найдено, но модель не вернула точки радужки. Проверьте загрузку актуальной модели.";
+        rafId = (!video.paused && !video.ended) ? requestAnimationFrame(renderFrame) : null;
+        return;
+      }
+      // MediaPipe Face Mesh: радужки 468–472 и 473–477.
+      // Контуры глаз используются для нормализации положения радужки.
+      const left = eyeGaze(p,[468,469,470,471,472],33,133,159,145);
+      const right = eyeGaze(p,[473,474,475,476,477],362,263,386,374);
+      const o1={x:left.center.x*canvas.width,y:left.center.y*canvas.height};
+      const o2={x:right.center.x*canvas.width,y:right.center.y*canvas.height};
+
+      // Первые 1,5 секунды: человек смотрит прямо в камеру для нейтральной калибровки.
+      const rawX = (left.x + right.x) / 2;
+      const rawY = (left.y + right.y) / 2;
+      if (!gazeBaseline) {
+        calibrationSamples.push({x:rawX, y:rawY});
+        const calibrationElapsed = Math.max(0, video.currentTime - calibrationStartTime);
+        if (calibrationElapsed >= 1.5 && calibrationSamples.length >= 5) {
+          const median = values => {
+            const sorted = [...values].sort((a,b)=>a-b);
+            return sorted[Math.floor(sorted.length/2)];
+          };
+          gazeBaseline = {
+            x: median(calibrationSamples.map(v=>v.x)),
+            y: median(calibrationSamples.map(v=>v.y))
+          };
+          statusEl.textContent = "Калибровка завершена. Продолжаем анализ взгляда.";
+        } else {
+          statusEl.textContent = `Калибровка взгляда: ${Math.min(99, Math.round(calibrationElapsed / 1.5 * 100))}%. Смотрите прямо в камеру.`;
+        }
+      }
+
+      const target = gazeBaseline
+        ? {x:(rawX-gazeBaseline.x)*1.8, y:(rawY-gazeBaseline.y)*1.8}
+        : {x:0,y:0};
+      target.x = Math.max(-1,Math.min(1,target.x));
+      target.y = Math.max(-1,Math.min(1,target.y));
+      smoothedGaze.x += (target.x-smoothedGaze.x)*SMOOTHING;
+      smoothedGaze.y += (target.y-smoothedGaze.y)*SMOOTHING;
+
+      drawRay(o1,smoothedGaze,"#ff4f79",0);
+      drawRay(o2,smoothedGaze,"#65e6d3",1);
+      const avgX=smoothedGaze.x, avgY=smoothedGaze.y;
+      const horizontal = avgX < -DEAD_ZONE ? "влево" : avgX > DEAD_ZONE ? "вправо" : "по центру";
+      const vertical = avgY < -DEAD_ZONE ? "вверх" : avgY > DEAD_ZONE ? "вниз" : "по центру";
+      gazeEl.textContent = gazeBaseline ? horizontal + " / " + vertical : "Калибровка…";
+      // Точки расположения глаз
+      [o1,o2].forEach((o,i)=>{ctx.fillStyle=i===0?"#ff4f79":"#65e6d3";ctx.beginPath();ctx.arc(o.x,o.y,Math.max(3,canvas.width/250),0,Math.PI*2);ctx.fill();});
+      } else {
+        faceEl.textContent = "Не найдено";
+        gazeEl.textContent = "—";
+      }
+      } else {
+        faceEl.textContent = "Face Mesh не загружен";
+        gazeEl.textContent = "Видео воспроизводится без анализа";
+      }
+  }
+  if (scheduleNext && !video.paused && !video.ended) rafId=requestAnimationFrame(renderFrame);
+}
+
+async function prepareVideoSource(source, label, isRemote=false) {
+  // Сначала открываем и декодируем само видео. Модель анализа не должна
+  // блокировать предварительную загрузку и показ выбранного файла.
+  video.pause();
+  cancelAnimationFrame(rafId);
+  rafId = null;
+
+  if (sourceObjectUrl && sourceObjectUrl !== source) {
+    URL.revokeObjectURL(sourceObjectUrl);
+    sourceObjectUrl = null;
+  }
+
+  video.removeAttribute("src");
+  video.crossOrigin = isRemote ? "anonymous" : null;
+  statusEl.textContent = isRemote ? "Загружаем видео по ссылке…" : "Открываем выбранное видео…";
+
+  try {
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const timeout = setTimeout(() => finish(new Error(
+        "Видео слишком долго открывается. Попробуйте другой файл или формат MP4 (H.264)."
+      )), 20000);
+
+      function finish(error) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        video.removeEventListener("loadeddata", onLoaded);
+        video.removeEventListener("error", onError);
+        error ? reject(error) : resolve();
+      }
+      function onLoaded() {
+        if (video.videoWidth > 0 && video.videoHeight > 0) finish();
+      }
+      function onError() {
+        const mediaError = video.error;
+        const reason = mediaError
+          ? `Ошибка видео (код ${mediaError.code}). Возможно, формат или видеокодек не поддерживается браузером.`
+          : "Браузер не смог открыть этот видеофайл. Попробуйте MP4 с кодеком H.264.";
+        finish(new Error(reason));
+      }
+
+      video.addEventListener("loadeddata", onLoaded);
+      video.addEventListener("error", onError);
+      video.src = source;
+      video.load();
+      // На случай, если данные уже доступны к моменту установки обработчиков.
+      if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) onLoaded();
+    });
+
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    placeholder.style.display = "none";
+    video.style.display = "none";
+
+    playBtn.disabled = false;
+    pauseBtn.disabled = false;
+    exportBtn.disabled = false;
+
+    frameCount = 0;
+    framesEl.textContent = "0";
+    faceEl.textContent = "Ожидание анализа";
+    gazeEl.textContent = "—";
+    calibrationSamples = [];
+    gazeBaseline = null;
+    smoothedGaze = {x:0, y:0};
+    calibrationStartTime = 0;
+    lastVideoTime = -1;
+    lastMediaPipeTimestamp = 0;
+
+    statusEl.textContent = `Видео загружено (${label}). Нажмите «Воспроизвести».`;
+  } catch (e) {
+    console.error("Ошибка загрузки видео:", e);
+    statusEl.textContent = e.message || "Не удалось загрузить видео.";
+    playBtn.disabled = true;
+    pauseBtn.disabled = true;
+    exportBtn.disabled = true;
+  }
+}
+
+// Вызываем системный выбор файла непосредственно из пользовательского нажатия.
+ // Это важно для Safari/iOS и мобильных браузеров: picker должен открываться сразу.
+chooseVideoBtn.addEventListener("click", () => fileInput.click());
+
+fileInput.addEventListener("change", async () => {
+  const file = fileInput.files?.[0];
+  if (!file) return;
+
+  const extension = file.name.split(".").pop()?.toLowerCase() || "";
+  const allowedExtensions = ["mp4", "mov", "m4v", "webm", "ogv", "ogg", "avi", "mkv", "3gp", "3g2"];
+  if (file.type && !file.type.startsWith("video/") && !allowedExtensions.includes(extension)) {
+    statusEl.textContent = "Пожалуйста, выберите видеофайл (например, MP4, MOV или WebM).";
+    fileInput.value = "";
+    return;
+  }
+  if (!file.size) {
+    statusEl.textContent = "Выбранный файл пустой или недоступен. Попробуйте выбрать его ещё раз.";
+    fileInput.value = "";
+    return;
+  }
+
+  const previousUrl = sourceObjectUrl;
+  const localUrl = URL.createObjectURL(file);
+  sourceObjectUrl = localUrl;
+  if (previousUrl && previousUrl !== localUrl) URL.revokeObjectURL(previousUrl);
+  fileInput.value = ""; // позволяет повторно выбрать тот же файл
+  await prepareVideoSource(localUrl, file.name, false);
+});
+
+loadUrlBtn.addEventListener("click", async () => {
+  const raw = videoUrlInput.value.trim();
+  if (!raw) {
+    statusEl.textContent = "Сначала вставьте ссылку на видео.";
+    return;
+  }
+  let parsed;
+  try { parsed = new URL(raw); }
+  catch {
+    statusEl.textContent = "Некорректная ссылка. Вставьте полный адрес, начинающийся с https:// или http://.";
+    return;
+  }
+  if (!["http:", "https:"].includes(parsed.protocol)) {
+    statusEl.textContent = "Поддерживаются только ссылки http:// и https://.";
+    return;
+  }
+  await prepareVideoSource(parsed.href, parsed.pathname.split("/").pop() || parsed.hostname, true);
+});
+
+playBtn.addEventListener("click", async () => {
+  if (!video.src) {
+    statusEl.textContent = "Сначала загрузите видео.";
+    return;
+  }
+  try {
+    if (!landmarker) {
+      statusEl.textContent = "Видео запускается. Подключаем локальный MediaPipe Face Mesh…";
+      try {
+        await initModel();
+      } catch (modelError) {
+        console.error("MediaPipe недоступен; запускаем видео без анализа:", modelError);
+        faceEl.textContent = "Ошибка загрузки модели";
+        gazeEl.textContent = "Анализ не запущен";
+        // Показываем настоящую причину, а не скрываем её за общим сообщением.
+        const detail = modelError?.stack || modelError?.message || String(modelError);
+        diagnosticEl.textContent = "Подробная ошибка подключения Face Mesh: " + detail + (location.protocol === "file:" ? "\n\nПроверьте, что сайт опубликован через HTTPS и в нём есть папка mediapipe со всеми файлами пакета." : "");
+        statusEl.textContent = "Видео воспроизводится без анализа. Причина показана ниже.";
+      }
+    }
+    if (!gazeBaseline) {
+      calibrationSamples = [];
+      calibrationStartTime = video.currentTime;
+    }
+    await video.play();
+    cancelAnimationFrame(rafId);
+    lastVideoTime = -1;
+    renderFrame(false); // немедленно рисуем первый кадр, не ждём следующего RAF
+    if (!video.paused && !video.ended) rafId = requestAnimationFrame(renderFrame);
+    if (landmarker) statusEl.textContent = "Идёт анализ видео… Первые 1,5 секунды смотрите прямо в камеру.";
+    else statusEl.textContent = "Видео идёт без анализа. Подробности ошибки показаны ниже.";
+  } catch (error) {
+    console.error("Ошибка запуска:", error);
+    statusEl.textContent = "Не удалось запустить видео: " + (error?.message || "проверьте формат файла и разрешения браузера.");
+  }
+});
+pauseBtn.addEventListener("click",()=>{video.pause();cancelAnimationFrame(rafId);statusEl.textContent="Воспроизведение приостановлено.";});
+
+exportBtn.addEventListener("click", async () => {
+  if (!video.src || exporting) return;
+  if (!("MediaRecorder" in window) || !canvas.captureStream) {
+    statusEl.textContent = "Экспорт не поддерживается этим браузером. Попробуйте актуальный Chrome или Edge.";
+    return;
+  }
+  exporting = true;
+  exportBtn.disabled = true;
+  recordedChunks = [];
+  statusEl.textContent = "Записываем видео с лазерной визуализацией…";
+  const stream = canvas.captureStream(30);
+  const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
+    ? "video/webm;codecs=vp9"
+    : (MediaRecorder.isTypeSupported("video/webm;codecs=vp8") ? "video/webm;codecs=vp8" : "video/webm");
+
+  const finishExport = () => {
+    if (recorder && recorder.state !== "inactive") recorder.stop();
+    stream.getTracks().forEach(track => track.stop());
+    cancelAnimationFrame(rafId);
+    rafId = null;
+  };
+
+  try {
+    recorder = new MediaRecorder(stream, { mimeType: mime });
+    recorder.ondataavailable = event => {
+      if (event.data && event.data.size) recordedChunks.push(event.data);
+    };
+    recorder.onerror = event => {
+      console.error("Ошибка записи:", event.error);
+      statusEl.textContent = "Во время экспорта произошла ошибка записи.";
+      finishExport();
+    };
+    recorder.onstop = () => {
+      const blob = new Blob(recordedChunks, { type: mime });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "gazevision-analysis.webm";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      exporting = false;
+      exportBtn.disabled = false;
+      statusEl.textContent = "Экспорт готов: gazevision-analysis.webm (без звуковой дорожки).";
+    };
+
+    video.pause();
+    video.currentTime = 0;
+    await new Promise(resolve => {
+      if (video.readyState >= 2) resolve();
+      else video.addEventListener("loadeddata", resolve, { once: true });
+    });
+    frameCount = 0;
+    framesEl.textContent = "0";
+    calibrationSamples = [];
+    gazeBaseline = null;
+    smoothedGaze = { x: 0, y: 0 };
+    calibrationStartTime = 0;
+    lastVideoTime = -1;
+
+    // Draw the first frame before recording starts.
+    renderFrame(false);
+    recorder.start(250);
+    calibrationStartTime = video.currentTime;
+    await video.play();
+
+    const exportLoop = () => {
+      if (!exporting) return;
+      renderFrame(false);
+      if (video.ended) {
+        finishExport();
+        return;
+      }
+      if (!video.paused) rafId = requestAnimationFrame(exportLoop);
+    };
+    exportLoop();
+  } catch (error) {
+    console.error("Ошибка экспорта:", error);
+    if (recorder && recorder.state !== "inactive") recorder.stop();
+    stream.getTracks().forEach(track => track.stop());
+    exporting = false;
+    exportBtn.disabled = false;
+    statusEl.textContent = "Не удалось экспортировать видео. Попробуйте Chrome или Edge.";
+  }
+});
+</script>
+</body>
+</html>
