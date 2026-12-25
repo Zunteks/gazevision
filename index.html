@@ -120,6 +120,7 @@ let faceMeshSendQueue = Promise.resolve();
 let frameCount = 0;
 let rafId = null;
 let lastVideoTime = -1;
+let forceRenderFrame = false;
 let recorder = null;
 let recordedChunks = [];
 let exporting = false;
@@ -485,7 +486,8 @@ function drawRay(origin, gaze, color, eyeIndex = 0, calibratedPoint = null) {
   ctx.restore();
 }
 async function renderFrame(scheduleNext = true) {
-  if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0 && video.currentTime !== lastVideoTime) {
+  if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0 && (video.currentTime !== lastVideoTime || forceRenderFrame)) {
+    forceRenderFrame = false;
     lastVideoTime = video.currentTime;
     const outputScale = Math.min(1, 1920 / Math.max(video.videoWidth, video.videoHeight));
     const outputWidth = Math.max(1, Math.round(video.videoWidth * outputScale));
@@ -613,6 +615,9 @@ async function renderFrame(scheduleNext = true) {
           else {smoothedCalibratedPoint.x+=(predictedPoint.x-smoothedCalibratedPoint.x)*alpha*.7;smoothedCalibratedPoint.y+=(predictedPoint.y-smoothedCalibratedPoint.y)*alpha*.7;}
         }
         const calibratedPoint=predictedPoint?smoothedCalibratedPoint:null;
+        // Keep the source frame and gaze analysis visible during calibration,
+        // but hide every laser overlay until the user places a calibration point.
+        if (!calibrationMode) {
         drawRay(origins[0],smooth,color,trackIndex*2,calibratedPoint);
         drawRay(origins[1],smooth,color,trackIndex*2+1,calibratedPoint);
         if (calibratedPoint) {
@@ -627,6 +632,7 @@ async function renderFrame(scheduleNext = true) {
           ctx.arc(o.x,o.y,Math.max(3,canvas.width/250),0,Math.PI*2);
           ctx.fill();
         });
+        }
         const horizontal = smooth.x < -DEAD_ZONE ? "влево" : smooth.x > DEAD_ZONE ? "вправо" : "по центру";
         const vertical = smooth.y < -DEAD_ZONE ? "вверх" : smooth.y > DEAD_ZONE ? "вниз" : "по центру";
         labels.push(`Человек ${trackIndex+1}: ${baseline ? horizontal + " / " + vertical : "калибровка"}`);
@@ -693,7 +699,9 @@ calibrateBtn.addEventListener("click", async () => {
       return;
     }
     calibrationMode = true;
-    statusEl.textContent = "Режим калибровки включён: нажмите на предмет в кадре, на который смотрит человек.";
+    forceRenderFrame = true;
+    renderFrame(false);
+    statusEl.textContent = "Режим калибровки включён: нажмите на предмет в кадре, на который смотрит человек. Лазеры скрыты до добавления точки.";
   } catch (error) {
     console.error("Ошибка подготовки калибровки:", error);
     statusEl.textContent = "Не удалось подготовить калибровку: " + (error?.message || "ошибка распознавания лица.");
@@ -721,11 +729,15 @@ canvas.addEventListener("click",event=>{
   });
   if(duplicate){
     calibrationMode=false;
+    forceRenderFrame = true;
+    renderFrame(false);
     statusEl.textContent="Этот кадр почти не отличается от предыдущей точки. Перемотайте видео к моменту, когда человек смотрит в другом направлении, поставьте на паузу и повторите.";
     calibrationHelp.textContent="Точка не добавлена: для каждой точки нужен отдельный кадр с другим направлением взгляда. После смены кадра снова нажмите «Добавить точку калибровки».";
     return;
   }
   calibrationPoints.push({features,x:px,y:py});smoothedCalibratedPoint=null;calibrationMode=false;
+  forceRenderFrame = true;
+  renderFrame(false);
   const trained=fitCalibration();
   calibrationHelp.textContent=trained?`Калибровка обучена по ${calibrationPoints.length} точкам. Добавьте точки в разных частях кадра для улучшения.`:`Точка сохранена: ${calibrationPoints.length}/5. Осталось добавить ${Math.max(0,5-calibrationPoints.length)} точки в разных частях кадра.`;
   statusEl.textContent=trained?`Калибровка готова по ${calibrationPoints.length} точкам.`:`Точка сохранена (${calibrationPoints.length}/5). Добавьте следующую.`;
