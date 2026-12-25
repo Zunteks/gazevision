@@ -126,7 +126,8 @@ let exporting = false;
 let processedBlobUrl = null;
 let calibrationSamples = [[], []];
 let gazeBaselines = [null, null];
-let smoothedGazes = [{ x: 0, y: 0 }, { x: 0, y: 0 }];
+let smoothedGazes = [{ x: 0, y: 0, initialized:false }, { x: 0, y: 0, initialized:false }];
+let gazeHistory = [[], []];
 let calibrationStartTime = 0;
 let sourceObjectUrl = null;
 let lastMediaPipeTimestamp = 0;
@@ -136,13 +137,17 @@ let lastGoodFaceLandmarks = [];
 let lastGoodFaceVideoTime = -1;
 let faceTemporarilyTracked = false;
 let faceTracks = [null, null];
+    gazeHistory=[[],[]];smoothedEyeOrigins=[null,null];lastSmoothVideoTime=null;
 let calibrationMode = false;
 let calibrationPoints = [];
 let latestGazeFeatures = null;
 let calibratedMapping = null;
 let smoothedCalibratedPoint = null;
+let gazeHistory = [[], []];
+let smoothedEyeOrigins = [null, null];
+let lastSmoothVideoTime = null;
 const CALIBRATION_FRAMES = 45;
-const SMOOTHING = 0.045; // very soft, frame-by-frame easing
+const SMOOTHING_TAU = 0.62; // seconds; time-based smoothing independent of frame rate
 const DEAD_ZONE = 0.16;
 
 async function initModel() {
@@ -244,39 +249,57 @@ async function initModelOnce() {
     cachedFaceLandmarks = latestResults.multiFaceLandmarks || [];
     lastAnalysisVideoTime = video.currentTime;
   }
+  // Lock onto the first detected person. From then on analyse only a crop
+  // around that person's last position; never fall back to a full-frame search.
+  let lockedFace = null;
+  let missedLockedFrames = 0;
+  const boundsOf = face => {
+    const xs=face.map(p=>p.x), ys=face.map(p=>p.y);
+    return {cx:(Math.min(...xs)+Math.max(...xs))/2,cy:(Math.min(...ys)+Math.max(...ys))/2,
+      w:Math.max(.025,Math.max(...xs)-Math.min(...xs)),h:Math.max(.035,Math.max(...ys)-Math.min(...ys))};
+  };
   landmarker = {
     detectForVideo: async sourceVideo => {
-      const imageWidth = sourceVideo.videoWidth;
-      const imageHeight = sourceVideo.videoHeight;
-      const scale = Math.min(1, maxAnalysisSide / Math.max(imageWidth, imageHeight));
-      const w = Math.max(1, Math.round(imageWidth * scale));
-      const h = Math.max(1, Math.round(imageHeight * scale));
-      if (analysisCanvas.width !== w || analysisCanvas.height !== h) {
-        analysisCanvas.width = w;
-        analysisCanvas.height = h;
-      }
-      analysisCtx.drawImage(sourceVideo, 0, 0, w, h);
-      await sendFrame(analysisCanvas);
-      let faces = latestResults.multiFaceLandmarks || [];
-      // Do not repeatedly scan a 3x3 grid when a face is already tracked.
-      // Fallback crops run only when the full-frame pass finds nothing.
-      if (!faces.length) {
-        const cropW = Math.min(imageWidth, Math.ceil(imageWidth * 0.62));
-        const cropH = Math.min(imageHeight, Math.ceil(imageHeight * 0.62));
-        const xStops = [...new Set([Math.round((imageWidth-cropW)/2), 0, imageWidth-cropW])];
-        const yStops = [...new Set([Math.round((imageHeight-cropH)/2), 0, imageHeight-cropH])];
-        const positions = [];
-        for (const y of yStops) for (const x of xStops) positions.push([x,y]);
-        positions.sort((a,b) =>
-          Math.hypot(a[0]+cropW/2-imageWidth/2,a[1]+cropH/2-imageHeight/2) -
-          Math.hypot(b[0]+cropW/2-imageWidth/2,b[1]+cropH/2-imageHeight/2));
-        // Centre first, then only four nearest regions; stop as soon as a face appears.
-        for (const [x, y] of positions.slice(0, 5)) {
-          const found = await scanTile(sourceVideo, x, y, cropW, cropH);
-          if (found.length) { faces = found; break; }
+      const imageWidth=sourceVideo.videoWidth, imageHeight=sourceVideo.videoHeight;
+      let faces=[];
+      if (!lockedFace) {
+        const scale=Math.min(1,maxAnalysisSide/Math.max(imageWidth,imageHeight));
+        const w=Math.max(1,Math.round(imageWidth*scale)),h=Math.max(1,Math.round(imageHeight*scale));
+        if(analysisCanvas.width!==w||analysisCanvas.height!==h){analysisCanvas.width=w;analysisCanvas.height=h;}
+        analysisCtx.drawImage(sourceVideo,0,0,w,h);
+        await sendFrame(analysisCanvas);
+        faces=latestResults.multiFaceLandmarks||[];
+        if(!faces.length){
+          const cropW=Math.min(imageWidth,Math.ceil(imageWidth*.62)),cropH=Math.min(imageHeight,Math.ceil(imageHeight*.62));
+          const xs=[...new Set([Math.round((imageWidth-cropW)/2),0,imageWidth-cropW])];
+          const ys=[...new Set([Math.round((imageHeight-cropH)/2),0,imageHeight-cropH])];
+          const positions=[];
+          for(const y of ys)for(const x of xs)positions.push([x,y]);
+          positions.sort((a,b)=>Math.hypot(a[0]+cropW/2-imageWidth/2,a[1]+cropH/2-imageHeight/2)-Math.hypot(b[0]+cropW/2-imageWidth/2,b[1]+cropH/2-imageHeight/2));
+          for(const [x,y] of positions.slice(0,5)){const found=await scanTile(sourceVideo,x,y,cropW,cropH);if(found.length){faces=found;break;}}
         }
+        if(faces.length){lockedFace=boundsOf(faces[0]);missedLockedFrames=0;}
+      } else {
+        const growth=1+Math.min(missedLockedFrames,12)*.10;
+        const cropW=Math.min(imageWidth,Math.max(imageWidth*.20,lockedFace.w*imageWidth*3.2*growth));
+        const cropH=Math.min(imageHeight,Math.max(imageHeight*.24,lockedFace.h*imageHeight*3.2*growth));
+        const x=Math.max(0,Math.min(imageWidth-cropW,lockedFace.cx*imageWidth-cropW/2));
+        const y=Math.max(0,Math.min(imageHeight-cropH,lockedFace.cy*imageHeight-cropH/2));
+        const found=await scanTile(sourceVideo,x,y,cropW,cropH);
+        if(found.length){
+          const candidate=boundsOf(found[0]);
+          const distance=Math.hypot(candidate.cx-lockedFace.cx,candidate.cy-lockedFace.cy);
+          // Reject a different face entering the tracking window.
+          if(distance<=Math.max(.13,Math.hypot(lockedFace.w,lockedFace.h)*1.8)){
+            lockedFace={cx:lockedFace.cx*.62+candidate.cx*.38,cy:lockedFace.cy*.62+candidate.cy*.38,
+              w:lockedFace.w*.65+candidate.w*.35,h:lockedFace.h*.65+candidate.h*.35};
+            faces=found;missedLockedFrames=0;
+          } else missedLockedFrames++;
+        } else missedLockedFrames++;
       }
-      return { faceLandmarks: faces.slice(0, 1) };
+      // If the selected person leaves frame, show no face instead of switching
+      // to another person. The identity lock lasts until a new video is loaded.
+      return {faceLandmarks:faces.slice(0,1),locked:!!lockedFace,missed:missedLockedFrames};
     }
   };
   lastMediaPipeTimestamp = 0;
@@ -565,20 +588,28 @@ async function renderFrame(scheduleNext = true) {
           : {x:0,y:0};
         target.x = Math.max(-0.38,Math.min(0.38,target.x));
         target.y = Math.max(-0.38,Math.min(0.38,target.y));
-        const predictedPoint = predictCalibratedPoint(gazeFeatures);
-        if (predictedPoint) {
-          if (!smoothedCalibratedPoint) smoothedCalibratedPoint = {...predictedPoint};
-          else {
-            smoothedCalibratedPoint.x += (predictedPoint.x - smoothedCalibratedPoint.x) * 0.055;
-            smoothedCalibratedPoint.y += (predictedPoint.y - smoothedCalibratedPoint.y) * 0.055;
-          }
+        const dt=lastSmoothVideoTime==null?0.12:Math.max(0.04,Math.min(0.5,video.currentTime-lastSmoothVideoTime));
+        lastSmoothVideoTime=video.currentTime;
+        const alpha=1-Math.exp(-dt/SMOOTHING_TAU);
+        const history=gazeHistory[0];history.push({x:target.x,y:target.y});if(history.length>7)history.shift();
+        const med=key=>{const a=history.map(v=>v[key]).sort((a,b)=>a-b);return a[Math.floor(a.length/2)];};
+        const filtered={x:med("x"),y:med("y")};
+        const smooth=smoothedGazes[0];
+        if(!smooth.initialized){smooth.x=filtered.x;smooth.y=filtered.y;smooth.initialized=true;}
+        else {smooth.x+=(filtered.x-smooth.x)*alpha;smooth.y+=(filtered.y-smooth.y)*alpha;}
+        const origins=[o1,o2].map((o,i)=>{
+          if(!smoothedEyeOrigins[i])smoothedEyeOrigins[i]={...o};
+          else {smoothedEyeOrigins[i].x+=(o.x-smoothedEyeOrigins[i].x)*alpha;smoothedEyeOrigins[i].y+=(o.y-smoothedEyeOrigins[i].y)*alpha;}
+          return smoothedEyeOrigins[i];
+        });
+        const predictedPoint=predictCalibratedPoint(gazeFeatures);
+        if(predictedPoint){
+          if(!smoothedCalibratedPoint)smoothedCalibratedPoint={...predictedPoint};
+          else {smoothedCalibratedPoint.x+=(predictedPoint.x-smoothedCalibratedPoint.x)*alpha*.7;smoothedCalibratedPoint.y+=(predictedPoint.y-smoothedCalibratedPoint.y)*alpha*.7;}
         }
-        const calibratedPoint = predictedPoint ? smoothedCalibratedPoint : null;
-        const smooth = smoothedGazes[trackIndex];
-        smooth.x += (target.x-smooth.x)*SMOOTHING;
-        smooth.y += (target.y-smooth.y)*SMOOTHING;
-        drawRay(o1,smooth,color,trackIndex*2,calibratedPoint);
-        drawRay(o2,smooth,color,trackIndex*2+1,calibratedPoint);
+        const calibratedPoint=predictedPoint?smoothedCalibratedPoint:null;
+        drawRay(origins[0],smooth,color,trackIndex*2,calibratedPoint);
+        drawRay(origins[1],smooth,color,trackIndex*2+1,calibratedPoint);
         if (calibratedPoint) {
           const rr=Math.max(8,canvas.width/90), halo=ctx.createRadialGradient(calibratedPoint.x,calibratedPoint.y,0,calibratedPoint.x,calibratedPoint.y,rr*2.6);
           halo.addColorStop(0,"rgba(255,255,255,.98)");halo.addColorStop(.2,color+"dd");halo.addColorStop(1,color+"00");
@@ -718,7 +749,8 @@ async function prepareVideoSource(source, label, isRemote=false) {
     calibrationSamples = [[], []];
     gazeBaselines = [null, null];
     calibrationPoints = []; calibratedMapping = null; smoothedCalibratedPoint = null; calibrationMode = false; latestGazeFeatures = null;
-    smoothedGazes = [{x:0,y:0},{x:0,y:0}];
+    smoothedGazes = [{x:0,y:0,initialized:false},{x:0,y:0,initialized:false}];
+    gazeHistory=[[],[]];smoothedEyeOrigins=[null,null];lastSmoothVideoTime=null;
     calibrationStartTime = 0;
     lastVideoTime = -1;
     lastMediaPipeTimestamp = 0;
@@ -918,6 +950,7 @@ exportBtn.addEventListener("click", async () => {
     lastAnalysisVideoTime = -1;
     cachedFaceLandmarks = [];
     faceTracks = [null, null];
+    gazeHistory=[[],[]];smoothedEyeOrigins=[null,null];lastSmoothVideoTime=null;
 
     // Finish drawing the first frame before recording starts.
     await renderFrame(false);
