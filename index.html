@@ -115,6 +115,7 @@ let sourceObjectUrl = null;
 let lastMediaPipeTimestamp = 0;
 let lastAnalysisVideoTime = -1;
 let cachedFaceLandmarks = [];
+let faceTracks = [null, null];
 const CALIBRATION_FRAMES = 45;
 const SMOOTHING = 0.18;
 const DEAD_ZONE = 0.12;
@@ -159,6 +160,13 @@ async function initModel() {
   // on every playback frame is unnecessarily expensive on mobile CPUs.
   const analysisCanvas = document.createElement("canvas");
   const analysisCtx = analysisCanvas.getContext("2d", { alpha: false, desynchronized: true });
+  // Pre-initialize the WASM/model on the already-loaded video. This catches
+  // missing or incompatible local assets before the user starts playback.
+  if (video.readyState >= 2 && video.videoWidth > 0) {
+    await mesh.send({ image: video });
+    cachedFaceLandmarks = latestResults.multiFaceLandmarks || [];
+    lastAnalysisVideoTime = video.currentTime;
+  }
   landmarker = {
     detectForVideo: async sourceVideo => {
       const maxSide = 640;
@@ -327,9 +335,12 @@ function drawRay(origin, gaze, color, eyeIndex = 0) {
 async function renderFrame(scheduleNext = true) {
   if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0 && video.currentTime !== lastVideoTime) {
     lastVideoTime = video.currentTime;
-    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
+    const outputScale = Math.min(1, 1920 / Math.max(video.videoWidth, video.videoHeight));
+    const outputWidth = Math.max(1, Math.round(video.videoWidth * outputScale));
+    const outputHeight = Math.max(1, Math.round(video.videoHeight * outputScale));
+    if (canvas.width !== outputWidth || canvas.height !== outputHeight) {
+      canvas.width = outputWidth;
+      canvas.height = outputHeight;
     }
     // Кадр всегда отображается, даже если модель распознавания пока не загрузилась.
     ctx.drawImage(video,0,0,canvas.width,canvas.height);
@@ -357,12 +368,29 @@ async function renderFrame(scheduleNext = true) {
       const faces = result.faceLandmarks.slice(0, 2).sort((a,b) => a[1].x - b[1].x);
       const palette = ["#ff4f79", "#65e6d3"];
       const labels = [];
+      const usedTracks = new Set();
+      const trackedFaces = faces.map(p => {
+        const point = p[1] || p[0];
+        let bestTrack = -1, bestDistance = Infinity;
+        faceTracks.forEach((track, index) => {
+          if (!track || usedTracks.has(index) || frameCount - track.seen > 90) return;
+          const distance = Math.hypot(point.x - track.x, point.y - track.y);
+          if (distance < bestDistance) { bestDistance = distance; bestTrack = index; }
+        });
+        if (bestTrack < 0) bestTrack = [0, 1].find(index => !usedTracks.has(index) && (!faceTracks[index] || frameCount - faceTracks[index].seen > 90));
+        if (bestTrack == null) bestTrack = [0, 1].find(index => !usedTracks.has(index));
+        usedTracks.add(bestTrack);
+        faceTracks[bestTrack] = { x: point.x, y: point.y, seen: frameCount };
+        return { landmarks: p, trackIndex: bestTrack };
+      });
       const median = values => {
         const sorted = [...values].sort((a,b)=>a-b);
         return sorted[Math.floor(sorted.length/2)];
       };
-      faces.forEach((p, faceIndex) => {
-        const color = palette[faceIndex];
+      trackedFaces.forEach((tracked, faceIndex) => {
+        const p = tracked.landmarks;
+        const trackIndex = tracked.trackIndex;
+        const color = palette[trackIndex];
         faceEl.textContent = `Обнаружено людей: ${faces.length}`;
         if (p.length < 478) {
           labels.push(`Человек ${faceIndex+1}: глаза не определены`);
@@ -375,8 +403,8 @@ async function renderFrame(scheduleNext = true) {
         const rawX = (left.x + right.x) / 2;
         const rawY = (left.y + right.y) / 2;
         const headPose = estimateHeadPose(p);
-        if (!gazeBaselines[faceIndex]) {
-          calibrationSamples[faceIndex].push({x:rawX, y:rawY, hx:headPose.x, hy:headPose.y});
+        if (!gazeBaselines[trackIndex]) {
+          calibrationSamples[trackIndex].push({x:rawX, y:rawY, hx:headPose.x, hy:headPose.y});
           const elapsed = Math.max(0, video.currentTime - calibrationStartTime);
           if (elapsed >= 1.5 && calibrationSamples[faceIndex].length >= 5) {
             gazeBaselines[faceIndex] = {
@@ -396,11 +424,11 @@ async function renderFrame(scheduleNext = true) {
           : {x:0,y:0};
         target.x = Math.max(-1,Math.min(1,target.x));
         target.y = Math.max(-1,Math.min(1,target.y));
-        const smooth = smoothedGazes[faceIndex];
+        const smooth = smoothedGazes[trackIndex];
         smooth.x += (target.x-smooth.x)*SMOOTHING;
         smooth.y += (target.y-smooth.y)*SMOOTHING;
-        drawRay(o1,smooth,color,faceIndex*2);
-        drawRay(o2,smooth,color,faceIndex*2+1);
+        drawRay(o1,smooth,color,trackIndex*2);
+        drawRay(o2,smooth,color,trackIndex*2+1);
         [o1,o2].forEach(o=>{
           ctx.fillStyle=color;
           ctx.beginPath();
@@ -409,7 +437,7 @@ async function renderFrame(scheduleNext = true) {
         });
         const horizontal = smooth.x < -DEAD_ZONE ? "влево" : smooth.x > DEAD_ZONE ? "вправо" : "по центру";
         const vertical = smooth.y < -DEAD_ZONE ? "вверх" : smooth.y > DEAD_ZONE ? "вниз" : "по центру";
-        labels.push(`Человек ${faceIndex+1}: ${baseline ? horizontal + " / " + vertical : "калибровка"}`);
+        labels.push(`Человек ${trackIndex+1}: ${baseline ? horizontal + " / " + vertical : "калибровка"}`);
       });
       gazeEl.textContent = labels.join(" · ");
       statusEl.textContent = faces.length === 2
@@ -477,8 +505,9 @@ async function prepareVideoSource(source, label, isRemote=false) {
       if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) onLoaded();
     });
 
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
+    const outputScale = Math.min(1, 1920 / Math.max(video.videoWidth, video.videoHeight));
+    canvas.width = Math.max(1, Math.round(video.videoWidth * outputScale));
+    canvas.height = Math.max(1, Math.round(video.videoHeight * outputScale));
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     placeholder.style.display = "none";
@@ -500,6 +529,7 @@ async function prepareVideoSource(source, label, isRemote=false) {
     lastMediaPipeTimestamp = 0;
     lastAnalysisVideoTime = -1;
     cachedFaceLandmarks = [];
+    faceTracks = [null, null];
 
     statusEl.textContent = `Видео загружено (${label}). Нажмите «Воспроизвести».`;
   } catch (e) {
@@ -658,9 +688,12 @@ exportBtn.addEventListener("click", async () => {
     smoothedGazes = [{x:0,y:0},{x:0,y:0}];
     calibrationStartTime = 0;
     lastVideoTime = -1;
+    lastAnalysisVideoTime = -1;
+    cachedFaceLandmarks = [];
+    faceTracks = [null, null];
 
-    // Draw the first frame before recording starts.
-    renderFrame(false);
+    // Finish drawing the first frame before recording starts.
+    await renderFrame(false);
     recorder.start(250);
     calibrationStartTime = video.currentTime;
     await video.play();
