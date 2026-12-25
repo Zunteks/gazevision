@@ -1,0 +1,9 @@
+{
+  "name": "gazevision-android",
+  "version": "1.0.0",
+  "private": true,
+  "description": "GazeVision Android web app with same-origin MediaPipe Face Mesh assets",
+  "dependencies": {
+    "@mediapipe/face_mesh": "0.4.1633559619"
+  }
+}
