@@ -109,6 +109,8 @@ const framesEl = document.getElementById("frames");
 const gazeEl = document.getElementById("gaze");
 
 let landmarker = null;
+let modelInitPromise = null;
+let faceMeshSendQueue = Promise.resolve();
 let frameCount = 0;
 let rafId = null;
 let lastVideoTime = -1;
@@ -130,6 +132,19 @@ const SMOOTHING = 0.18;
 const DEAD_ZONE = 0.12;
 
 async function initModel() {
+  // Face Mesh's legacy Emscripten runtime is not re-entrant: concurrent
+  // constructors/sends can corrupt its global Module state on mobile browsers.
+  if (landmarker) return true;
+  if (modelInitPromise) return modelInitPromise;
+  modelInitPromise = initModelOnce();
+  try {
+    return await modelInitPromise;
+  } finally {
+    modelInitPromise = null;
+  }
+}
+
+async function initModelOnce() {
   diagnosticEl.textContent = "";
   statusEl.textContent = "Подключаем локальный MediaPipe Face Mesh…";
   if (location.protocol === "file:") {
@@ -165,6 +180,13 @@ async function initModel() {
 
   let latestResults = { multiFaceLandmarks: [] };
   mesh.onResults(results => { latestResults = results; });
+  // Serialize all WASM calls. The legacy Face Mesh runtime must never receive
+  // two overlapping send() calls, even if playback/export are started together.
+  const sendFrame = image => {
+    const task = faceMeshSendQueue.then(() => mesh.send({ image }));
+    faceMeshSendQueue = task.catch(() => {});
+    return task;
+  };
   // Analyze a downscaled copy: sending a 4K/1080p phone frame to Face Mesh
   // on every playback frame is unnecessarily expensive on mobile CPUs.
   const analysisCanvas = document.createElement("canvas");
@@ -172,7 +194,7 @@ async function initModel() {
   // Pre-initialize the WASM/model on the already-loaded video. This catches
   // missing or incompatible local assets before the user starts playback.
   if (video.readyState >= 2 && video.videoWidth > 0) {
-    await mesh.send({ image: video });
+    await sendFrame(video);
     cachedFaceLandmarks = latestResults.multiFaceLandmarks || [];
     lastAnalysisVideoTime = video.currentTime;
   }
@@ -187,7 +209,7 @@ async function initModel() {
         analysisCanvas.height = h;
       }
       analysisCtx.drawImage(sourceVideo, 0, 0, w, h);
-      await mesh.send({ image: analysisCanvas });
+      await sendFrame(analysisCanvas);
       return { faceLandmarks: latestResults.multiFaceLandmarks || [] };
     }
   };
