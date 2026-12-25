@@ -63,6 +63,8 @@
       <button id="play" disabled>▶ Воспроизвести</button>
       <button id="pause" class="secondary" disabled>Ⅱ Пауза</button>
       <button id="export" class="secondary" disabled>Обработать видео целиком</button>
+      <button id="calibrate" class="secondary" disabled>＋ Добавить точку калибровки</button>
+      <button id="clearCalibration" class="secondary" disabled>Сбросить калибровку</button>
     </div>
     <div class="stage">
       <div id="placeholder" class="placeholder">Загрузите видео, на котором видно до двух лиц.<br>Для лучшего результата лицо должно быть хорошо освещено и не закрыто.</div>
@@ -81,6 +83,7 @@
     <button id="downloadResult" class="secondary" style="display:none">Скачать готовое видео</button>
     <p id="diagnostic" class="note" style="color:#ffb6a8;overflow-wrap:anywhere" aria-live="polite"></p>
     <p class="note">Для каждого из двух людей отдельно первые 1,5 секунды используются как нейтральная отправная точка; специально смотреть на заданные точки не нужно. При взгляде прямо показываются маркеры у глаз, а не случайный луч вверх или вниз.</p>
+    <p class="note" id="calibrationHelp">Калибровка: поставьте видео на паузу в момент, когда человек смотрит на хорошо видимый предмет. Нажмите «Добавить точку калибровки», затем нажмите на сам предмет в кадре. Повторите минимум для пяти разных точек по всему кадру.</p>
     <p class="laser-note">Лазер плавно тянется от глаз через кадр до его края: объекты на линии взгляда оказываются под лучом. Направление взгляда оценивается приблизительно по радужкам и повороту головы; точное распознавание конкретного объекта требует отдельной калибровки.</p>
     <p class="note"><strong>О ссылках:</strong> вставляйте прямой адрес видеофайла (например, MP4 или WebM). Обычная ссылка на страницу сайта не равна ссылке на сам видеофайл: браузер не позволяет этой странице произвольно скачивать видео с чужих сайтов из-за ограничений безопасности (CORS), авторизации и DRM. Для YouTube, TikTok и подобных сервисов понадобится отдельная серверная интеграция; текущая версия не обходит защиту и не скачивает видео с таких страниц. Видео по прямой ссылке обрабатывается в браузере, если хостинг разрешает воспроизведение и доступ к кадрам.</p>
   </section>
@@ -107,6 +110,9 @@ const diagnosticEl = document.getElementById("diagnostic");
 const faceEl = document.getElementById("face");
 const framesEl = document.getElementById("frames");
 const gazeEl = document.getElementById("gaze");
+const calibrateBtn = document.getElementById("calibrate");
+const clearCalibrationBtn = document.getElementById("clearCalibration");
+const calibrationHelp = document.getElementById("calibrationHelp");
 
 let landmarker = null;
 let modelInitPromise = null;
@@ -130,6 +136,10 @@ let lastGoodFaceLandmarks = [];
 let lastGoodFaceVideoTime = -1;
 let faceTemporarilyTracked = false;
 let faceTracks = [null, null];
+let calibrationMode = false;
+let calibrationPoints = [];
+let latestGazeFeatures = null;
+let calibratedMapping = null;
 const CALIBRATION_FRAMES = 45;
 const SMOOTHING = 0.045; // very soft, frame-by-frame easing
 const DEAD_ZONE = 0.16;
@@ -301,7 +311,33 @@ function eyeGaze(pts, irisIds, cornerA, cornerB, upperId, lowerId) {
   return { x: (nx-.5)*2, y: (ny-.5)*2, center:{x:(a.x+b.x)/2,y:(up.y+low.y)/2} };
 }
 
-function drawRay(origin, gaze, color, eyeIndex = 0) {
+function solveLinearSystem(matrix, vector) {
+  const a = matrix.map((row, i) => [...row, vector[i]]), n = vector.length;
+  for (let col=0;col<n;col++) {
+    let pivot=col;
+    for(let row=col+1;row<n;row++) if(Math.abs(a[row][col])>Math.abs(a[pivot][col])) pivot=row;
+    if(Math.abs(a[pivot][col])<1e-9) return null;
+    [a[col],a[pivot]]=[a[pivot],a[col]];
+    const div=a[col][col]; for(let j=col;j<=n;j++) a[col][j]/=div;
+    for(let row=0;row<n;row++){if(row===col)continue;const f=a[row][col];for(let j=col;j<=n;j++)a[row][j]-=f*a[col][j];}
+  }
+  return a.map(row=>row[n]);
+}
+function fitCalibration() {
+  if(calibrationPoints.length<5){calibratedMapping=null;return false;}
+  const n=5, xtx=Array.from({length:n},()=>Array(n).fill(0)), bx=Array(n).fill(0), by=Array(n).fill(0);
+  for(const sample of calibrationPoints){const f=sample.features;for(let i=0;i<n;i++){bx[i]+=f[i]*sample.x;by[i]+=f[i]*sample.y;for(let j=0;j<n;j++)xtx[i][j]+=f[i]*f[j];}}
+  for(let i=0;i<n-1;i++)xtx[i][i]+=1e-5;
+  const x=solveLinearSystem(xtx,bx), y=solveLinearSystem(xtx,by);
+  if(!x||!y){calibratedMapping=null;return false;} calibratedMapping={x,y};return true;
+}
+function predictCalibratedPoint(features) {
+  if(!calibratedMapping||!features)return null;
+  const x=calibratedMapping.x.reduce((sum,c,i)=>sum+c*features[i],0)*canvas.width;
+  const y=calibratedMapping.y.reduce((sum,c,i)=>sum+c*features[i],0)*canvas.height;
+  return {x:Math.max(0,Math.min(canvas.width,x)),y:Math.max(0,Math.min(canvas.height,y))};
+}
+function drawRay(origin, gaze, color, eyeIndex = 0, calibratedPoint = null) {
   // Многослойный луч: широкий рассеянный объём, цветная оболочка и белое ядро.
   // Направление остаётся двумерной оценкой по положению радужки.
   const mag = Math.hypot(gaze.x, gaze.y);
@@ -313,7 +349,7 @@ function drawRay(origin, gaze, color, eyeIndex = 0) {
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
 
-  if (mag < DEAD_ZONE) {
+  if (mag < DEAD_ZONE && !calibratedPoint) {
     const r = Math.max(7, canvas.width / 105);
     const pulse = 1 + Math.sin(performance.now() / 650) * 0.025;
     const glow = ctx.createRadialGradient(origin.x, origin.y, 0, origin.x, origin.y, r * 2.8);
@@ -340,8 +376,8 @@ function drawRay(origin, gaze, color, eyeIndex = 0) {
   const tx = ux > 0 ? (canvas.width - origin.x) / ux : (ux < 0 ? -origin.x / ux : Infinity);
   const ty = uy > 0 ? (canvas.height - origin.y) / uy : (uy < 0 ? -origin.y / uy : Infinity);
   const length = Math.max(0, Math.min(tx, ty));
-  const x2 = Math.max(0, Math.min(canvas.width, origin.x + ux * length));
-  const y2 = Math.max(0, Math.min(canvas.height, origin.y + uy * length));
+  const x2 = calibratedPoint ? Math.max(0, Math.min(canvas.width, calibratedPoint.x)) : Math.max(0, Math.min(canvas.width, origin.x + ux * length));
+  const y2 = calibratedPoint ? Math.max(0, Math.min(canvas.height, calibratedPoint.y)) : Math.max(0, Math.min(canvas.height, origin.y + uy * length));
   const dx = x2 - origin.x, dy = y2 - origin.y;
   const beamLength = Math.hypot(dx, dy);
   const px = -dy / (beamLength || 1), py = dx / (beamLength || 1);
@@ -505,6 +541,8 @@ async function renderFrame(scheduleNext = true) {
         const rawX = (left.x + right.x) / 2;
         const rawY = (left.y + right.y) / 2;
         const headPose = estimateHeadPose(p);
+        const gazeFeatures = [rawX, rawY, headPose.x, headPose.y, 1];
+        latestGazeFeatures = gazeFeatures;
         if (!gazeBaselines[trackIndex]) {
           calibrationSamples[trackIndex].push({x:rawX, y:rawY, hx:headPose.x, hy:headPose.y});
           const elapsed = Math.max(0, video.currentTime - calibrationStartTime);
@@ -526,11 +564,18 @@ async function renderFrame(scheduleNext = true) {
           : {x:0,y:0};
         target.x = Math.max(-0.38,Math.min(0.38,target.x));
         target.y = Math.max(-0.38,Math.min(0.38,target.y));
+        const calibratedPoint = predictCalibratedPoint(gazeFeatures);
         const smooth = smoothedGazes[trackIndex];
         smooth.x += (target.x-smooth.x)*SMOOTHING;
         smooth.y += (target.y-smooth.y)*SMOOTHING;
-        drawRay(o1,smooth,color,trackIndex*2);
-        drawRay(o2,smooth,color,trackIndex*2+1);
+        drawRay(o1,smooth,color,trackIndex*2,calibratedPoint);
+        drawRay(o2,smooth,color,trackIndex*2+1,calibratedPoint);
+        if (calibratedPoint) {
+          const rr=Math.max(8,canvas.width/90), halo=ctx.createRadialGradient(calibratedPoint.x,calibratedPoint.y,0,calibratedPoint.x,calibratedPoint.y,rr*2.6);
+          halo.addColorStop(0,"rgba(255,255,255,.98)");halo.addColorStop(.2,color+"dd");halo.addColorStop(1,color+"00");
+          ctx.fillStyle=halo;ctx.beginPath();ctx.arc(calibratedPoint.x,calibratedPoint.y,rr*2.6,0,Math.PI*2);ctx.fill();
+          ctx.strokeStyle="#fff";ctx.lineWidth=Math.max(1.5,canvas.width/700);ctx.beginPath();ctx.arc(calibratedPoint.x,calibratedPoint.y,rr*.7,0,Math.PI*2);ctx.stroke();
+        }
         [o1,o2].forEach(o=>{
           ctx.fillStyle=color;
           ctx.beginPath();
@@ -563,6 +608,27 @@ async function renderFrame(scheduleNext = true) {
   if (scheduleNext && !video.paused && !video.ended) rafId=requestAnimationFrame(renderFrame);
 }
 
+calibrateBtn.addEventListener("click", () => {
+  if(!video.src||!video.paused){statusEl.textContent="Поставьте видео на паузу на кадре, где человек смотрит на известный предмет.";return;}
+  if(!latestGazeFeatures){statusEl.textContent="Сначала дождитесь обнаружения лица на этом кадре.";return;}
+  calibrationMode=true;statusEl.textContent="Теперь нажмите на предмет, на который человек смотрит.";
+});
+clearCalibrationBtn.addEventListener("click",()=>{
+  calibrationPoints=[];calibratedMapping=null;calibrationMode=false;
+  calibrationHelp.textContent="Калибровка сброшена. Добавьте минимум пять контрольных точек.";
+  statusEl.textContent="Калибровка сброшена.";
+});
+canvas.addEventListener("click",event=>{
+  if(!calibrationMode||!latestGazeFeatures)return;
+  const rect=canvas.getBoundingClientRect(),scale=Math.min(rect.width/canvas.width,rect.height/canvas.height);
+  const drawnW=canvas.width*scale,drawnH=canvas.height*scale,offsetX=(rect.width-drawnW)/2,offsetY=(rect.height-drawnH)/2;
+  const px=(event.clientX-rect.left-offsetX)/drawnW,py=(event.clientY-rect.top-offsetY)/drawnH;
+  if(px<0||px>1||py<0||py>1)return;
+  calibrationPoints.push({features:[...latestGazeFeatures],x:px,y:py});calibrationMode=false;
+  const trained=fitCalibration();
+  calibrationHelp.textContent=trained?`Калибровка обучена по ${calibrationPoints.length} точкам. Добавьте точки в разных частях кадра для улучшения.`:`Добавлена точка ${calibrationPoints.length}/5. Нужны ещё ${Math.max(0,5-calibrationPoints.length)} разные точки.`;
+  statusEl.textContent=trained?`Калибровка готова по ${calibrationPoints.length} точкам.`:`Точка сохранена (${calibrationPoints.length}/5). Добавьте следующую.`;
+});
 async function prepareVideoSource(source, label, isRemote=false) {
   // Сначала открываем и декодируем само видео. Модель анализа не должна
   // блокировать предварительную загрузку и показ выбранного файла.
@@ -639,6 +705,7 @@ async function prepareVideoSource(source, label, isRemote=false) {
     gazeEl.textContent = "—";
     calibrationSamples = [[], []];
     gazeBaselines = [null, null];
+    calibrationPoints = []; calibratedMapping = null; calibrationMode = false; latestGazeFeatures = null;
     smoothedGazes = [{x:0,y:0},{x:0,y:0}];
     calibrationStartTime = 0;
     lastVideoTime = -1;
@@ -734,6 +801,8 @@ playBtn.addEventListener("click", async () => {
       calibrationSamples = [[], []];
       calibrationStartTime = video.currentTime;
     }
+    calibrateBtn.disabled = false;
+    clearCalibrationBtn.disabled = false;
     await video.play();
     cancelAnimationFrame(rafId);
     lastVideoTime = -1;
