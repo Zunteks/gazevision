@@ -144,8 +144,8 @@ async function initModel() {
   candidate.setOptions({
     maxNumFaces: 1,
     refineLandmarks: true,
-    minDetectionConfidence: 0.5,
-    minTrackingConfidence: 0.5
+    minDetectionConfidence: 0.35,
+    minTrackingConfidence: 0.4
   });
   // Legacy Face Mesh fetches WASM/data on the first send(); keep the instance
   // and surface any initialization failure from the first analyzed frame.
@@ -159,7 +159,7 @@ async function initModel() {
   const analysisCtx = analysisCanvas.getContext("2d", { alpha: false, desynchronized: true });
   landmarker = {
     detectForVideo: async sourceVideo => {
-      const maxSide = 480;
+      const maxSide = 720;
       const scale = Math.min(1, maxSide / Math.max(sourceVideo.videoWidth, sourceVideo.videoHeight));
       const w = Math.max(1, Math.round(sourceVideo.videoWidth * scale));
       const h = Math.max(1, Math.round(sourceVideo.videoHeight * scale));
@@ -169,7 +169,14 @@ async function initModel() {
       }
       analysisCtx.drawImage(sourceVideo, 0, 0, w, h);
       await mesh.send({ image: analysisCanvas });
-      return { faceLandmarks: latestResults.multiFaceLandmarks || [] };
+      let faces = latestResults.multiFaceLandmarks || [];
+      // If the face is small or distant, retry once with the original-resolution
+      // video frame rather than silently reporting "not found".
+      if (!faces.length && (sourceVideo.videoWidth > w || sourceVideo.videoHeight > h)) {
+        await mesh.send({ image: sourceVideo });
+        faces = latestResults.multiFaceLandmarks || [];
+      }
+      return { faceLandmarks: faces };
     }
   };
   lastMediaPipeTimestamp = 0;
@@ -551,8 +558,9 @@ playBtn.addEventListener("click", async () => {
     await video.play();
     cancelAnimationFrame(rafId);
     lastVideoTime = -1;
-    renderFrame(false); // немедленно рисуем первый кадр, не ждём следующего RAF
-    if (!video.paused && !video.ended) rafId = requestAnimationFrame(renderFrame);
+    // Start one serialized render loop. renderFrame schedules the next frame
+    // only after the current Face Mesh request has completed.
+    renderFrame();
     if (landmarker) statusEl.textContent = "Идёт анализ видео… Первые 1,5 секунды смотрите прямо в камеру.";
     else statusEl.textContent = "Видео идёт без анализа. Подробности ошибки показаны ниже.";
   } catch (error) {
@@ -629,9 +637,9 @@ exportBtn.addEventListener("click", async () => {
     calibrationStartTime = video.currentTime;
     await video.play();
 
-    const exportLoop = () => {
+    const exportLoop = async () => {
       if (!exporting) return;
-      renderFrame(false);
+      await renderFrame(false);
       if (video.ended) {
         finishExport();
         return;
