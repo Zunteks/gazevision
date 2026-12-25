@@ -171,8 +171,8 @@ async function initModelOnce() {
   candidate.setOptions({
     maxNumFaces: 2,
     refineLandmarks: true,
-    minDetectionConfidence: 0.5,
-    minTrackingConfidence: 0.5
+    minDetectionConfidence: 0.35,
+    minTrackingConfidence: 0.4
   });
   // Legacy Face Mesh fetches WASM/data on the first send(); keep the instance
   // and surface any initialization failure from the first analyzed frame.
@@ -187,12 +187,44 @@ async function initModelOnce() {
     faceMeshSendQueue = task.catch(() => {});
     return task;
   };
-  // Analyze a downscaled copy: sending a 4K/1080p phone frame to Face Mesh
-  // on every playback frame is unnecessarily expensive on mobile CPUs.
+  // Full-frame detection is followed by overlapping high-resolution crop scans
+  // whenever faces are missing or occupy only a small part of the image.
   const analysisCanvas = document.createElement("canvas");
   const analysisCtx = analysisCanvas.getContext("2d", { alpha: false, desynchronized: true });
-  // Pre-initialize the WASM/model on the already-loaded video. This catches
-  // missing or incompatible local assets before the user starts playback.
+  const tileCanvas = document.createElement("canvas");
+  const tileCtx = tileCanvas.getContext("2d", { alpha: false, desynchronized: true });
+  const maxAnalysisSide = 1280;
+  const maxTileSide = 960;
+  const mapTileLandmarks = (landmarks, x, y, width, height, imageWidth, imageHeight) =>
+    landmarks.map(point => ({ ...point, x: (x + point.x * width) / imageWidth, y: (y + point.y * height) / imageHeight }));
+  const faceWidth = face => {
+    const xs = face.map(point => point.x);
+    return Math.max(...xs) - Math.min(...xs);
+  };
+  const mergeFaces = (base, extra) => {
+    const merged = [...base];
+    for (const candidate of extra) {
+      const c = candidate[1] || candidate[0];
+      if (!merged.some(face => {
+        const p = face[1] || face[0];
+        return Math.hypot(p.x - c.x, p.y - c.y) < 0.11;
+      })) merged.push(candidate);
+    }
+    return merged.sort((a,b) => (a[1] || a[0]).x - (b[1] || b[0]).x).slice(0, 2);
+  };
+  const scanTile = async (sourceVideo, x, y, cropW, cropH) => {
+    const scale = Math.min(1, maxTileSide / Math.max(cropW, cropH));
+    const w = Math.max(1, Math.round(cropW * scale));
+    const h = Math.max(1, Math.round(cropH * scale));
+    if (tileCanvas.width !== w || tileCanvas.height !== h) {
+      tileCanvas.width = w;
+      tileCanvas.height = h;
+    }
+    tileCtx.drawImage(sourceVideo, x, y, cropW, cropH, 0, 0, w, h);
+    await sendFrame(tileCanvas);
+    return (latestResults.multiFaceLandmarks || []).map(face =>
+      mapTileLandmarks(face, x, y, cropW, cropH, sourceVideo.videoWidth, sourceVideo.videoHeight));
+  };
   if (video.readyState >= 2 && video.videoWidth > 0) {
     await sendFrame(video);
     cachedFaceLandmarks = latestResults.multiFaceLandmarks || [];
@@ -200,17 +232,34 @@ async function initModelOnce() {
   }
   landmarker = {
     detectForVideo: async sourceVideo => {
-      const maxSide = 960;
-      const scale = Math.min(1, maxSide / Math.max(sourceVideo.videoWidth, sourceVideo.videoHeight));
-      const w = Math.max(1, Math.round(sourceVideo.videoWidth * scale));
-      const h = Math.max(1, Math.round(sourceVideo.videoHeight * scale));
+      const imageWidth = sourceVideo.videoWidth;
+      const imageHeight = sourceVideo.videoHeight;
+      const scale = Math.min(1, maxAnalysisSide / Math.max(imageWidth, imageHeight));
+      const w = Math.max(1, Math.round(imageWidth * scale));
+      const h = Math.max(1, Math.round(imageHeight * scale));
       if (analysisCanvas.width !== w || analysisCanvas.height !== h) {
         analysisCanvas.width = w;
         analysisCanvas.height = h;
       }
       analysisCtx.drawImage(sourceVideo, 0, 0, w, h);
       await sendFrame(analysisCanvas);
-      return { faceLandmarks: latestResults.multiFaceLandmarks || [] };
+      let faces = latestResults.multiFaceLandmarks || [];
+      const needsDetail = faces.length === 0 || faces.some(face => faceWidth(face) < 0.28);
+      if (needsDetail) {
+        const cropW = Math.min(imageWidth, Math.ceil(imageWidth * 0.66));
+        const cropH = Math.min(imageHeight, Math.ceil(imageHeight * 0.66));
+        const positions = [
+          [0, 0],
+          [Math.max(0, imageWidth - cropW), 0],
+          [0, Math.max(0, imageHeight - cropH)],
+          [Math.max(0, imageWidth - cropW), Math.max(0, imageHeight - cropH)]
+        ];
+        for (const [x, y] of positions) {
+          faces = mergeFaces(faces, await scanTile(sourceVideo, x, y, cropW, cropH));
+          if (faces.length >= 2 && faces.every(face => faceWidth(face) >= 0.18)) break;
+        }
+      }
+      return { faceLandmarks: faces };
     }
   };
   lastMediaPipeTimestamp = 0;
