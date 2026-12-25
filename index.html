@@ -72,12 +72,12 @@
     <div class="stats">
       <div class="stat"><small>Обнаружение лица</small><strong id="face">Ожидание видео</strong></div>
       <div class="stat"><small>Кадров обработано</small><strong id="frames">0</strong></div>
-      <div class="stat"><small>Положение взгляда</small><strong id="gaze">—</strong></div>
+      <div class="stat"><small>Оценка направления взгляда</small><strong id="gaze">—</strong></div>
     </div>
     <p id="status" class="status">Выберите видеофайл, чтобы начать.</p>
     <p id="diagnostic" class="note" style="color:#ffb6a8;overflow-wrap:anywhere" aria-live="polite"></p>
     <p class="note">Калибровка: после нажатия «Воспроизвести» первые 1,5 секунды смотрите прямо в камеру. Программа запоминает нейтральное положение глаз и сглаживает дрожание. При взгляде прямо показываются маркеры у глаз, а не случайный луч вверх или вниз.</p>
-    <p class="laser-note">Лазерный эффект: объёмное свечение, яркое ядро и мягкий ореол. Это визуализация оценённого направления взгляда, а не измерение точки фокусировки в 3D-пространстве.</p>
+    <p class="laser-note">Лазерный эффект: объёмное свечение, яркое ядро и мягкий ореол. Направление оценивается по положению радужек и повороту головы. Это приблизительная оценка, а не точное определение точки фиксации на экране.</p>
     <p class="note"><strong>О ссылках:</strong> вставляйте прямой адрес видеофайла (например, MP4 или WebM). Обычная ссылка на страницу сайта не равна ссылке на сам видеофайл: браузер не позволяет этой странице произвольно скачивать видео с чужих сайтов из-за ограничений безопасности (CORS), авторизации и DRM. Для YouTube, TikTok и подобных сервисов понадобится отдельная серверная интеграция; текущая версия не обходит защиту и не скачивает видео с таких страниц. Видео по прямой ссылке обрабатывается в браузере, если хостинг разрешает воспроизведение и доступ к кадрам.</p>
   </section>
 </main>
@@ -184,6 +184,22 @@ async function initModel() {
   return true;
 }
 
+
+function estimateHeadPose(pts) {
+  // Приближённая ориентация головы по ключевым точкам Face Mesh.
+  // Это не полноценная 3D-реконструкция, но помогает не терять направление,
+  // когда человек поворачивает или наклоняет голову.
+  const left = pts[234], right = pts[454], nose = pts[1];
+  const forehead = pts[10], chin = pts[152];
+  const faceWidth = Math.max(0.0001, Math.abs(right.x - left.x));
+  const faceHeight = Math.max(0.0001, Math.abs(chin.y - forehead.y));
+  const faceCenterX = (left.x + right.x) / 2;
+  const faceCenterY = (forehead.y + chin.y) / 2;
+  return {
+    x: (nose.x - faceCenterX) / faceWidth,
+    y: (nose.y - faceCenterY) / faceHeight
+  };
+}
 function eyeGaze(pts, irisIds, cornerA, cornerB, upperId, lowerId) {
   const iris = irisIds.map(i => pts[i]);
   const cx = iris.reduce((s,p)=>s+p.x,0)/iris.length;
@@ -355,8 +371,9 @@ async function renderFrame(scheduleNext = true) {
       // Первые 1,5 секунды: человек смотрит прямо в камеру для нейтральной калибровки.
       const rawX = (left.x + right.x) / 2;
       const rawY = (left.y + right.y) / 2;
+      const headPose = estimateHeadPose(p);
       if (!gazeBaseline) {
-        calibrationSamples.push({x:rawX, y:rawY});
+        calibrationSamples.push({x:rawX, y:rawY, hx:headPose.x, hy:headPose.y});
         const calibrationElapsed = Math.max(0, video.currentTime - calibrationStartTime);
         if (calibrationElapsed >= 1.5 && calibrationSamples.length >= 5) {
           const median = values => {
@@ -365,7 +382,9 @@ async function renderFrame(scheduleNext = true) {
           };
           gazeBaseline = {
             x: median(calibrationSamples.map(v=>v.x)),
-            y: median(calibrationSamples.map(v=>v.y))
+            y: median(calibrationSamples.map(v=>v.y)),
+            hx: median(calibrationSamples.map(v=>v.hx)),
+            hy: median(calibrationSamples.map(v=>v.hy))
           };
           statusEl.textContent = "Калибровка завершена. Продолжаем анализ взгляда.";
         } else {
@@ -373,8 +392,14 @@ async function renderFrame(scheduleNext = true) {
         }
       }
 
+      // Объединяем движение радужек с поворотом головы.
+      // Глазной компонент точнее для небольших движений, голова помогает
+      // распознавать крупные повороты влево/вправо и вверх/вниз.
       const target = gazeBaseline
-        ? {x:(rawX-gazeBaseline.x)*1.8, y:(rawY-gazeBaseline.y)*1.8}
+        ? {
+            x:(rawX-gazeBaseline.x)*1.7 + (headPose.x-gazeBaseline.hx)*2.8,
+            y:(rawY-gazeBaseline.y)*1.7 + (headPose.y-gazeBaseline.hy)*2.4
+          }
         : {x:0,y:0};
       target.x = Math.max(-1,Math.min(1,target.x));
       target.y = Math.max(-1,Math.min(1,target.y));
