@@ -46,7 +46,7 @@
 <body>
 <main>
   <header>
-    <div><h1>Gaze<span>Vision</span></h1><div class="sub">Одновременный приблизительный анализ взгляда двух людей</div></div>
+    <div><h1>Gaze<span>Vision</span></h1><div class="sub">Анализ взгляда человека на переднем плане</div></div>
     <div class="pill">Android · локальные ресурсы MediaPipe</div>
   </header>
 
@@ -131,8 +131,8 @@ let lastGoodFaceVideoTime = -1;
 let faceTemporarilyTracked = false;
 let faceTracks = [null, null];
 const CALIBRATION_FRAMES = 45;
-const SMOOTHING = 0.18;
-const DEAD_ZONE = 0.12;
+const SMOOTHING = 0.12;
+const DEAD_ZONE = 0.16;
 
 async function initModel() {
   // Face Mesh's legacy Emscripten runtime is not re-entrant: concurrent
@@ -172,7 +172,7 @@ async function initModelOnce() {
   let mesh = null;
   const candidate = new window.FaceMesh({ locateFile: file => new URL(file, assetBase).href });
   candidate.setOptions({
-    maxNumFaces: 2,
+    maxNumFaces: 1,
     refineLandmarks: true,
     minDetectionConfidence: 0.35,
     minTrackingConfidence: 0.4
@@ -196,8 +196,8 @@ async function initModelOnce() {
   const analysisCtx = analysisCanvas.getContext("2d", { alpha: false, desynchronized: true });
   const tileCanvas = document.createElement("canvas");
   const tileCtx = tileCanvas.getContext("2d", { alpha: false, desynchronized: true });
-  const maxAnalysisSide = 1280;
-  const maxTileSide = 960;
+  const maxAnalysisSide = 960;
+  const maxTileSide = 640;
   const mapTileLandmarks = (landmarks, x, y, width, height, imageWidth, imageHeight) =>
     landmarks.map(point => ({ ...point, x: (x + point.x * width) / imageWidth, y: (y + point.y * height) / imageHeight }));
   const faceWidth = face => {
@@ -247,25 +247,25 @@ async function initModelOnce() {
       analysisCtx.drawImage(sourceVideo, 0, 0, w, h);
       await sendFrame(analysisCanvas);
       let faces = latestResults.multiFaceLandmarks || [];
-      const needsDetail = faces.length === 0 || faces.some(face => faceWidth(face) < 0.28);
-      if (needsDetail) {
-        // 3x3 overlapping scan: smaller faces can be missed in the full frame.
-        const cropW = Math.min(imageWidth, Math.ceil(imageWidth * 0.58));
-        const cropH = Math.min(imageHeight, Math.ceil(imageHeight * 0.58));
-        const xStops = [...new Set([0, Math.round((imageWidth-cropW)/2), imageWidth-cropW])];
-        const yStops = [...new Set([0, Math.round((imageHeight-cropH)/2), imageHeight-cropH])];
+      // Do not repeatedly scan a 3x3 grid when a face is already tracked.
+      // Fallback crops run only when the full-frame pass finds nothing.
+      if (!faces.length) {
+        const cropW = Math.min(imageWidth, Math.ceil(imageWidth * 0.62));
+        const cropH = Math.min(imageHeight, Math.ceil(imageHeight * 0.62));
+        const xStops = [...new Set([Math.round((imageWidth-cropW)/2), 0, imageWidth-cropW])];
+        const yStops = [...new Set([Math.round((imageHeight-cropH)/2), 0, imageHeight-cropH])];
         const positions = [];
         for (const y of yStops) for (const x of xStops) positions.push([x,y]);
-        // Try the centre first, then move outwards to cover the full frame.
         positions.sort((a,b) =>
           Math.hypot(a[0]+cropW/2-imageWidth/2,a[1]+cropH/2-imageHeight/2) -
           Math.hypot(b[0]+cropW/2-imageWidth/2,b[1]+cropH/2-imageHeight/2));
-        for (const [x, y] of positions) {
-          faces = mergeFaces(faces, await scanTile(sourceVideo, x, y, cropW, cropH));
-          if (faces.length >= 2 && faces.every(face => faceWidth(face) >= 0.14)) break;
+        // Centre first, then only four nearest regions; stop as soon as a face appears.
+        for (const [x, y] of positions.slice(0, 5)) {
+          const found = await scanTile(sourceVideo, x, y, cropW, cropH);
+          if (found.length) { faces = found; break; }
         }
       }
-      return { faceLandmarks: faces };
+      return { faceLandmarks: faces.slice(0, 1) };
     }
   };
   lastMediaPipeTimestamp = 0;
@@ -335,7 +335,7 @@ function drawRay(origin, gaze, color, eyeIndex = 0) {
 
   const ux = gaze.x / mag;
   const uy = gaze.y / mag;
-  const length = Math.hypot(canvas.width, canvas.height) * 1.15;
+  const length = Math.hypot(canvas.width, canvas.height) * 0.42;
   const x2 = Math.max(0, Math.min(canvas.width, origin.x + ux * length));
   const y2 = Math.max(0, Math.min(canvas.height, origin.y + uy * length));
   const dx = x2 - origin.x, dy = y2 - origin.y;
@@ -461,7 +461,7 @@ async function renderFrame(scheduleNext = true) {
     frameCount++;
     framesEl.textContent = String(frameCount);
     if (result.faceLandmarks && result.faceLandmarks.length) {
-      const faces = result.faceLandmarks.slice(0, 2).sort((a,b) => a[1].x - b[1].x);
+      const faces = result.faceLandmarks.slice(0, 1);
       const palette = ["#ff4f79", "#65e6d3"];
       const labels = [];
       const usedTracks = new Set();
