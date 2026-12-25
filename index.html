@@ -140,6 +140,7 @@ let calibrationMode = false;
 let calibrationPoints = [];
 let latestGazeFeatures = null;
 let calibratedMapping = null;
+let smoothedCalibratedPoint = null;
 const CALIBRATION_FRAMES = 45;
 const SMOOTHING = 0.045; // very soft, frame-by-frame easing
 const DEAD_ZONE = 0.16;
@@ -564,7 +565,15 @@ async function renderFrame(scheduleNext = true) {
           : {x:0,y:0};
         target.x = Math.max(-0.38,Math.min(0.38,target.x));
         target.y = Math.max(-0.38,Math.min(0.38,target.y));
-        const calibratedPoint = predictCalibratedPoint(gazeFeatures);
+        const predictedPoint = predictCalibratedPoint(gazeFeatures);
+        if (predictedPoint) {
+          if (!smoothedCalibratedPoint) smoothedCalibratedPoint = {...predictedPoint};
+          else {
+            smoothedCalibratedPoint.x += (predictedPoint.x - smoothedCalibratedPoint.x) * 0.055;
+            smoothedCalibratedPoint.y += (predictedPoint.y - smoothedCalibratedPoint.y) * 0.055;
+          }
+        }
+        const calibratedPoint = predictedPoint ? smoothedCalibratedPoint : null;
         const smooth = smoothedGazes[trackIndex];
         smooth.x += (target.x-smooth.x)*SMOOTHING;
         smooth.y += (target.y-smooth.y)*SMOOTHING;
@@ -614,7 +623,7 @@ calibrateBtn.addEventListener("click", () => {
   calibrationMode=true;statusEl.textContent="Теперь нажмите на предмет, на который человек смотрит.";
 });
 clearCalibrationBtn.addEventListener("click",()=>{
-  calibrationPoints=[];calibratedMapping=null;calibrationMode=false;
+  calibrationPoints=[];calibratedMapping=null;smoothedCalibratedPoint=null;calibrationMode=false;
   calibrationHelp.textContent="Калибровка сброшена. Добавьте минимум пять контрольных точек.";
   statusEl.textContent="Калибровка сброшена.";
 });
@@ -705,7 +714,7 @@ async function prepareVideoSource(source, label, isRemote=false) {
     gazeEl.textContent = "—";
     calibrationSamples = [[], []];
     gazeBaselines = [null, null];
-    calibrationPoints = []; calibratedMapping = null; calibrationMode = false; latestGazeFeatures = null;
+    calibrationPoints = []; calibratedMapping = null; smoothedCalibratedPoint = null; calibrationMode = false; latestGazeFeatures = null;
     smoothedGazes = [{x:0,y:0},{x:0,y:0}];
     calibrationStartTime = 0;
     lastVideoTime = -1;
