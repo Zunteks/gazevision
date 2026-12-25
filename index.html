@@ -905,6 +905,25 @@ playBtn.addEventListener("click", async () => {
         statusEl.textContent = "Видео воспроизводится без анализа. Причина показана ниже.";
       }
     }
+    const restartingFromBeginning = video.ended || video.currentTime < 0.05;
+    if (restartingFromBeginning) {
+      // A replay starts at an earlier timestamp. Discard landmarks and tracking
+      // state from the end of the previous pass, but keep the learned calibration.
+      landmarker?.resetTracking?.();
+      cachedFaceLandmarks = [];
+      lastGoodFaceLandmarks = [];
+      lastGoodFaceVideoTime = -1;
+      faceTemporarilyTracked = false;
+      faceTracks = [null, null];
+      gazeHistory = [[], []];
+      smoothedGazes = [{x:0,y:0,initialized:false},{x:0,y:0,initialized:false}];
+      smoothedEyeOrigins = [null, null];
+      smoothedCalibratedPoint = null;
+      lastAnalysisVideoTime = -1;
+    } else {
+      // Force a fresh detection immediately after resuming from pause.
+      lastAnalysisVideoTime = video.currentTime - 0.1;
+    }
     if (gazeBaselines.every(value => !value)) {
       calibrationSamples = [[], []];
       calibrationStartTime = video.currentTime;
