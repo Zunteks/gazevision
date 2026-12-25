@@ -153,9 +153,22 @@ async function initModel() {
 
   let latestResults = { multiFaceLandmarks: [] };
   mesh.onResults(results => { latestResults = results; });
+  // Analyze a downscaled copy: sending a 4K/1080p phone frame to Face Mesh
+  // on every playback frame is unnecessarily expensive on mobile CPUs.
+  const analysisCanvas = document.createElement("canvas");
+  const analysisCtx = analysisCanvas.getContext("2d", { alpha: false, desynchronized: true });
   landmarker = {
     detectForVideo: async sourceVideo => {
-      await mesh.send({ image: sourceVideo });
+      const maxSide = 480;
+      const scale = Math.min(1, maxSide / Math.max(sourceVideo.videoWidth, sourceVideo.videoHeight));
+      const w = Math.max(1, Math.round(sourceVideo.videoWidth * scale));
+      const h = Math.max(1, Math.round(sourceVideo.videoHeight * scale));
+      if (analysisCanvas.width !== w || analysisCanvas.height !== h) {
+        analysisCanvas.width = w;
+        analysisCanvas.height = h;
+      }
+      analysisCtx.drawImage(sourceVideo, 0, 0, w, h);
+      await mesh.send({ image: analysisCanvas });
       return { faceLandmarks: latestResults.multiFaceLandmarks || [] };
     }
   };
