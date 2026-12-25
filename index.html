@@ -634,6 +634,18 @@ exportBtn.addEventListener("click", async () => {
     statusEl.textContent = "Экспорт не поддерживается этим браузером. Попробуйте актуальный Chrome или Edge.";
     return;
   }
+  // Export must never silently produce a video without analysis overlays.
+  if (!landmarker) {
+    try {
+      statusEl.textContent = "Подготавливаем модель анализа перед экспортом…";
+      await initModel();
+    } catch (modelError) {
+      const detail = modelError?.stack || modelError?.message || String(modelError);
+      diagnosticEl.textContent = "Не удалось подготовить Face Mesh для экспорта: " + detail;
+      statusEl.textContent = "Экспорт остановлен: модель анализа не загрузилась.";
+      return;
+    }
+  }
   exporting = true;
   exportBtn.disabled = true;
   recordedChunks = [];
