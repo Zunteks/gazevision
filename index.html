@@ -644,6 +644,9 @@ async function prepareVideoSource(source, label, isRemote=false) {
   video.pause();
   cancelAnimationFrame(rafId);
   rafId = null;
+  calibrationPoints = []; calibratedMapping = null; smoothedCalibratedPoint = null; calibrationMode = false; latestGazeFeatures = null;
+  calibrateBtn.disabled = true; clearCalibrationBtn.disabled = true;
+  calibrationHelp.textContent = "Для нового видео выполните калибровку заново: минимум пять точек, на которые человек точно смотрит.";
 
   if (sourceObjectUrl && sourceObjectUrl !== source) {
     URL.revokeObjectURL(sourceObjectUrl);
