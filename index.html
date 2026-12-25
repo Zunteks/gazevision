@@ -39,7 +39,7 @@
     .status { color:var(--accent); min-height:22px; }
     .laser-note { color:#b9c9e8; font-size:12px; margin:8px 0 0; }
     button:focus-visible, input:focus-visible { outline:2px solid #fff; outline-offset:3px; }
-    @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+    @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
     @media(max-width:650px){ header{align-items:flex-start; flex-direction:column}.stats{grid-template-columns:1fr} }
   </style>
 </head>
@@ -67,7 +67,7 @@
       <button id="clearCalibration" class="secondary" disabled>Сбросить калибровку</button>
     </div>
     <div class="stage">
-      <div id="placeholder" class="placeholder">Загрузите видео, на котором видно до двух лиц.<br>Для лучшего результата лицо должно быть хорошо освещено и не закрыто.</div>
+      <div id="placeholder" class="placeholder">Загрузите видео, на котором хорошо видно лицо одного человека.<br>Лучший результат — при хорошем освещении, без сильных поворотов и перекрытий лица.</div>
       <video id="video" playsinline muted></video>
       <video id="resultVideo" controls playsinline style="display:none;width:100%;max-height:70vh;background:#050811"></video>
       <canvas id="canvas"></canvas>
@@ -79,12 +79,12 @@
     </div>
     <div style="margin-top:14px;background:#0d1527;border:1px solid var(--line);border-radius:999px;height:10px;overflow:hidden"><div id="progressBar" style="height:100%;width:0%;background:var(--accent);transition:width .15s"></div></div>
     <p id="progressText" class="note">Обработка ещё не началась.</p>
-    <p id="status" class="status">Выберите видеофайл, чтобы начать.</p>
+    <p id="status" class="status" role="status" aria-live="polite">Выберите видеофайл, чтобы начать.</p>
     <button id="downloadResult" class="secondary" style="display:none">Скачать готовое видео</button>
     <p id="diagnostic" class="note" style="color:#ffb6a8;overflow-wrap:anywhere" aria-live="polite"></p>
-    <p class="note">Для каждого из двух людей отдельно первые 1,5 секунды используются как нейтральная отправная точка; специально смотреть на заданные точки не нужно. При взгляде прямо показываются маркеры у глаз, а не случайный луч вверх или вниз.</p>
+    <p class="note">Для наиболее стабильного результата в кадре должен быть один хорошо различимый человек. Без калибровки направление взгляда приблизительное; калибровка помогает привязать направление взгляда к точкам именно этого видео.</p>
     <p class="note" id="calibrationHelp">Калибровка: найдите кадр, где человек смотрит на заметный объект, и поставьте видео на паузу. Нажмите «Добавить точку калибровки», затем щёлкните по этому объекту. Для следующей точки перемотайте/проиграйте видео до другого момента, когда взгляд направлен на другой объект, снова поставьте на паузу и добавьте точку. Нужно минимум 5 разных направлений взгляда. После калибровки нажмите «Воспроизвести», чтобы лазеры отслеживали взгляд в движении.</p>
-    <p class="laser-note">Лазер плавно тянется от глаз через кадр до его края: объекты на линии взгляда оказываются под лучом. Направление взгляда оценивается приблизительно по радужкам и повороту головы; точное распознавание конкретного объекта требует отдельной калибровки.</p>
+    <p class="laser-note">Лазеры плавно выходят из области глаз. После калибровки их конечная точка показывает оценку места взгляда в кадре; без калибровки луч показывает только приблизительное направление. Это экспериментальная оценка, а не медицинское или профессиональное eye-tracking оборудование.</p>
     <p class="note"><strong>О ссылках:</strong> вставляйте прямой адрес видеофайла (например, MP4 или WebM). Обычная ссылка на страницу сайта не равна ссылке на сам видеофайл: браузер не позволяет этой странице произвольно скачивать видео с чужих сайтов из-за ограничений безопасности (CORS), авторизации и DRM. Для YouTube, TikTok и подобных сервисов понадобится отдельная серверная интеграция; текущая версия не обходит защиту и не скачивает видео с таких страниц. Видео по прямой ссылке обрабатывается в браузере, если хостинг разрешает воспроизведение и доступ к кадрам.</p>
   </section>
 </main>
@@ -133,6 +133,8 @@ let sourceObjectUrl = null;
 let lastMediaPipeTimestamp = 0;
 let lastAnalysisVideoTime = -1;
 let detectionInFlight = false;
+// Invalidates asynchronous detections when the user replays, seeks to a new source, or exports from the beginning.
+let trackingEpoch = 0;
 let cachedFaceLandmarks = [];
 let lastGoodFaceLandmarks = [];
 let lastGoodFaceVideoTime = -1;
@@ -498,12 +500,14 @@ async function renderFrame(scheduleNext = true) {
     if (landmarker) {
       let result = { faceLandmarks: cachedFaceLandmarks, temporarilyTracked: faceTemporarilyTracked };
       // Run Face Mesh about 8 times per second; draw the video between detections.
-      if ((lastAnalysisVideoTime < 0 || video.currentTime - lastAnalysisVideoTime >= 0.08) && !detectionInFlight) {
+      if ((lastAnalysisVideoTime < 0 || video.currentTime - lastAnalysisVideoTime >= 0.12) && !detectionInFlight) {
         const analysisTime = video.currentTime;
+        const analysisEpoch = trackingEpoch;
         const timestamp = Math.max(performance.now(), lastMediaPipeTimestamp + 1);
         lastAnalysisVideoTime = analysisTime;
         detectionInFlight = true;
         landmarker.detectForVideo(video, timestamp).then(detected => {
+          if (analysisEpoch !== trackingEpoch) return;
           cachedFaceLandmarks = detected.faceLandmarks || [];
           faceTemporarilyTracked = false;
           if (cachedFaceLandmarks.length) {
@@ -515,6 +519,7 @@ async function renderFrame(scheduleNext = true) {
           }
           lastMediaPipeTimestamp = timestamp;
         }).catch(e => {
+          if (analysisEpoch !== trackingEpoch) return;
           console.error("Ошибка анализа кадра:", e);
           statusEl.textContent = "Ошибка анализа кадра: " + (e?.message || "неизвестная ошибка");
         }).finally(() => { detectionInFlight = false; });
@@ -729,6 +734,7 @@ async function prepareVideoSource(source, label, isRemote=false) {
   // Сначала открываем и декодируем само видео. Модель анализа не должна
   // блокировать предварительную загрузку и показ выбранного файла.
   video.pause();
+  trackingEpoch++;
   landmarker?.resetTracking?.();
   cancelAnimationFrame(rafId);
   rafId = null;
@@ -907,6 +913,7 @@ playBtn.addEventListener("click", async () => {
     }
     const restartingFromBeginning = video.ended || video.currentTime < 0.05;
     if (restartingFromBeginning) {
+      trackingEpoch++;
       // A replay starts at an earlier timestamp. Discard landmarks and tracking
       // state from the end of the previous pass, but keep the learned calibration.
       landmarker?.resetTracking?.();
@@ -1018,6 +1025,7 @@ exportBtn.addEventListener("click", async () => {
     };
 
     video.pause();
+    trackingEpoch++;
     video.currentTime = 0;
     landmarker?.resetTracking?.();
     await new Promise(resolve => {
