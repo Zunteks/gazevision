@@ -648,15 +648,53 @@ async function renderFrame(scheduleNext = true) {
   if (scheduleNext && !video.paused && !video.ended) rafId=requestAnimationFrame(renderFrame);
 }
 
-calibrateBtn.addEventListener("click", () => {
-  if(!video.src){statusEl.textContent="Сначала загрузите видео.";return;}
-  if(!video.paused){statusEl.textContent="Сначала нажмите «Пауза», затем добавьте точку калибровки.";return;}
-  if(!latestGazeFeatures){statusEl.textContent="На этом кадре лицо ещё не проанализировано. Запустите видео на секунду, поставьте на паузу и повторите.";return;}
+calibrateBtn.addEventListener("click", async () => {
+  if (!video.src) {
+    statusEl.textContent = "Сначала загрузите видео.";
+    return;
+  }
+  if (!video.paused) {
+    statusEl.textContent = "Сначала нажмите «Пауза», затем добавьте точку калибровки.";
+    return;
+  }
+
   resultVideo.pause();
-  resultVideo.style.display="none";
-  canvas.style.display="block";
-  calibrationMode=true;
-  statusEl.textContent="Режим калибровки включён: нажмите на предмет в кадре. Точка будет сохранена.";
+  resultVideo.style.display = "none";
+  canvas.style.display = "block";
+
+  // If the user has not started playback yet, initialize Face Mesh and briefly
+  // advance the video so at least one real frame can be analysed.
+  calibrateBtn.disabled = true;
+  try {
+    if (!landmarker) {
+      statusEl.textContent = "Подготавливаем распознавание лица для калибровки…";
+      await initModel();
+    }
+    if (!latestGazeFeatures) {
+      statusEl.textContent = "Находим лицо на кадре…";
+      if (video.ended) video.currentTime = 0;
+      await video.play();
+      renderFrame();
+      const deadline = Date.now() + 4000;
+      while (!latestGazeFeatures && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      video.pause();
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (!latestGazeFeatures) {
+      statusEl.textContent = "Лицо не удалось распознать. Проверьте, что оно хорошо видно, затем попробуйте ещё раз.";
+      return;
+    }
+    calibrationMode = true;
+    statusEl.textContent = "Режим калибровки включён: нажмите на предмет в кадре, на который смотрит человек.";
+  } catch (error) {
+    console.error("Ошибка подготовки калибровки:", error);
+    statusEl.textContent = "Не удалось подготовить калибровку: " + (error?.message || "ошибка распознавания лица.");
+  } finally {
+    calibrateBtn.disabled = false;
+  }
 });
 clearCalibrationBtn.addEventListener("click",()=>{
   calibrationPoints=[];calibratedMapping=null;smoothedCalibratedPoint=null;calibrationMode=false;
@@ -747,6 +785,8 @@ async function prepareVideoSource(source, label, isRemote=false) {
     playBtn.disabled = false;
     pauseBtn.disabled = false;
     exportBtn.disabled = false;
+    calibrateBtn.disabled = false;
+    clearCalibrationBtn.disabled = false;
 
     frameCount = 0;
     framesEl.textContent = "0";
