@@ -132,6 +132,7 @@ let calibrationStartTime = 0;
 let sourceObjectUrl = null;
 let lastMediaPipeTimestamp = 0;
 let lastAnalysisVideoTime = -1;
+let detectionInFlight = false;
 let cachedFaceLandmarks = [];
 let lastGoodFaceLandmarks = [];
 let lastGoodFaceVideoTime = -1;
@@ -146,7 +147,7 @@ let smoothedCalibratedPoint = null;
 let smoothedEyeOrigins = [null, null];
 let lastSmoothVideoTime = null;
 const CALIBRATION_FRAMES = 45;
-const SMOOTHING_TAU = 0.62; // seconds; time-based smoothing independent of frame rate
+const SMOOTHING_TAU = 0.20; // seconds; responsive smoothing without visible lag
 const DEAD_ZONE = 0.16;
 
 async function initModel() {
@@ -498,28 +499,26 @@ async function renderFrame(scheduleNext = true) {
     if (landmarker) {
       let result = { faceLandmarks: cachedFaceLandmarks, temporarilyTracked: faceTemporarilyTracked };
       // Run Face Mesh about 8 times per second; draw the video between detections.
-      if (lastAnalysisVideoTime < 0 || video.currentTime - lastAnalysisVideoTime >= 0.12) {
-      try {
-        result = await landmarker.detectForVideo(video, Math.max(performance.now(), lastMediaPipeTimestamp + 1));
-        cachedFaceLandmarks = result.faceLandmarks || [];
-        faceTemporarilyTracked = false;
-        if (cachedFaceLandmarks.length) {
-          lastGoodFaceLandmarks = cachedFaceLandmarks;
-          lastGoodFaceVideoTime = video.currentTime;
-        } else if (lastGoodFaceLandmarks.length && video.currentTime - lastGoodFaceVideoTime <= 0.45) {
-          // Briefly bridge detector dropouts without pretending a fresh detection occurred.
-          cachedFaceLandmarks = lastGoodFaceLandmarks;
-          faceTemporarilyTracked = true;
-          result = { faceLandmarks: cachedFaceLandmarks, temporarilyTracked: true };
-        }
-        lastAnalysisVideoTime = video.currentTime;
-        lastMediaPipeTimestamp = performance.now();
-    } catch (e) {
-      console.error("Ошибка анализа кадра:", e);
-      statusEl.textContent = "Ошибка анализа кадра: " + (e?.message || "неизвестная ошибка");
-      rafId = (!video.paused && !video.ended) ? requestAnimationFrame(renderFrame) : null;
-      return;
-    }
+      if ((lastAnalysisVideoTime < 0 || video.currentTime - lastAnalysisVideoTime >= 0.08) && !detectionInFlight) {
+        const analysisTime = video.currentTime;
+        const timestamp = Math.max(performance.now(), lastMediaPipeTimestamp + 1);
+        lastAnalysisVideoTime = analysisTime;
+        detectionInFlight = true;
+        landmarker.detectForVideo(video, timestamp).then(detected => {
+          cachedFaceLandmarks = detected.faceLandmarks || [];
+          faceTemporarilyTracked = false;
+          if (cachedFaceLandmarks.length) {
+            lastGoodFaceLandmarks = cachedFaceLandmarks;
+            lastGoodFaceVideoTime = analysisTime;
+          } else if (lastGoodFaceLandmarks.length && analysisTime - lastGoodFaceVideoTime <= 0.45) {
+            cachedFaceLandmarks = lastGoodFaceLandmarks;
+            faceTemporarilyTracked = true;
+          }
+          lastMediaPipeTimestamp = timestamp;
+        }).catch(e => {
+          console.error("Ошибка анализа кадра:", e);
+          statusEl.textContent = "Ошибка анализа кадра: " + (e?.message || "неизвестная ошибка");
+        }).finally(() => { detectionInFlight = false; });
       }
       if (!result.temporarilyTracked) result = { faceLandmarks: cachedFaceLandmarks };
     frameCount++;
@@ -591,7 +590,7 @@ async function renderFrame(scheduleNext = true) {
         const dt=lastSmoothVideoTime==null?0.12:Math.max(0.04,Math.min(0.5,video.currentTime-lastSmoothVideoTime));
         lastSmoothVideoTime=video.currentTime;
         const alpha=1-Math.exp(-dt/SMOOTHING_TAU);
-        const history=gazeHistory[0];history.push({x:target.x,y:target.y});if(history.length>7)history.shift();
+        const history=gazeHistory[0];history.push({x:target.x,y:target.y});if(history.length>3)history.shift();
         const med=key=>{const a=history.map(v=>v[key]).sort((a,b)=>a-b);return a[Math.floor(a.length/2)];};
         const filtered={x:med("x"),y:med("y")};
         const smooth=smoothedGazes[0];
