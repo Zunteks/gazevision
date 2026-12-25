@@ -126,6 +126,8 @@ let sourceObjectUrl = null;
 let lastMediaPipeTimestamp = 0;
 let lastAnalysisVideoTime = -1;
 let cachedFaceLandmarks = [];
+let lastGoodFaceLandmarks = [];
+let lastGoodFaceVideoTime = -1;
 let faceTracks = [null, null];
 const CALIBRATION_FRAMES = 45;
 const SMOOTHING = 0.18;
@@ -246,17 +248,20 @@ async function initModelOnce() {
       let faces = latestResults.multiFaceLandmarks || [];
       const needsDetail = faces.length === 0 || faces.some(face => faceWidth(face) < 0.28);
       if (needsDetail) {
-        const cropW = Math.min(imageWidth, Math.ceil(imageWidth * 0.66));
-        const cropH = Math.min(imageHeight, Math.ceil(imageHeight * 0.66));
-        const positions = [
-          [0, 0],
-          [Math.max(0, imageWidth - cropW), 0],
-          [0, Math.max(0, imageHeight - cropH)],
-          [Math.max(0, imageWidth - cropW), Math.max(0, imageHeight - cropH)]
-        ];
+        // 3x3 overlapping scan: smaller faces can be missed in the full frame.
+        const cropW = Math.min(imageWidth, Math.ceil(imageWidth * 0.58));
+        const cropH = Math.min(imageHeight, Math.ceil(imageHeight * 0.58));
+        const xStops = [...new Set([0, Math.round((imageWidth-cropW)/2), imageWidth-cropW])];
+        const yStops = [...new Set([0, Math.round((imageHeight-cropH)/2), imageHeight-cropH])];
+        const positions = [];
+        for (const y of yStops) for (const x of xStops) positions.push([x,y]);
+        // Try the centre first, then move outwards to cover the full frame.
+        positions.sort((a,b) =>
+          Math.hypot(a[0]+cropW/2-imageWidth/2,a[1]+cropH/2-imageHeight/2) -
+          Math.hypot(b[0]+cropW/2-imageWidth/2,b[1]+cropH/2-imageHeight/2));
         for (const [x, y] of positions) {
           faces = mergeFaces(faces, await scanTile(sourceVideo, x, y, cropW, cropH));
-          if (faces.length >= 2 && faces.every(face => faceWidth(face) >= 0.18)) break;
+          if (faces.length >= 2 && faces.every(face => faceWidth(face) >= 0.14)) break;
         }
       }
       return { faceLandmarks: faces };
@@ -432,6 +437,14 @@ async function renderFrame(scheduleNext = true) {
       try {
         result = await landmarker.detectForVideo(video, Math.max(performance.now(), lastMediaPipeTimestamp + 1));
         cachedFaceLandmarks = result.faceLandmarks || [];
+        if (cachedFaceLandmarks.length) {
+          lastGoodFaceLandmarks = cachedFaceLandmarks;
+          lastGoodFaceVideoTime = video.currentTime;
+        } else if (lastGoodFaceLandmarks.length && video.currentTime - lastGoodFaceVideoTime <= 0.45) {
+          // Briefly bridge detector dropouts without pretending a fresh detection occurred.
+          cachedFaceLandmarks = lastGoodFaceLandmarks;
+          result = { faceLandmarks: cachedFaceLandmarks, temporarilyTracked: true };
+        }
         lastAnalysisVideoTime = video.currentTime;
         lastMediaPipeTimestamp = performance.now();
     } catch (e) {
@@ -441,7 +454,7 @@ async function renderFrame(scheduleNext = true) {
       return;
     }
       }
-      result = { faceLandmarks: cachedFaceLandmarks };
+      if (!result.temporarilyTracked) result = { faceLandmarks: cachedFaceLandmarks };
     frameCount++;
     framesEl.textContent = String(frameCount);
     if (result.faceLandmarks && result.faceLandmarks.length) {
@@ -471,7 +484,9 @@ async function renderFrame(scheduleNext = true) {
         const p = tracked.landmarks;
         const trackIndex = tracked.trackIndex;
         const color = palette[trackIndex];
-        faceEl.textContent = `Обнаружено людей: ${faces.length}`;
+        faceEl.textContent = result.temporarilyTracked
+          ? `Временно удерживается позиция: ${faces.length}`
+          : `Обнаружено людей: ${faces.length}`;
         if (p.length < 478) {
           labels.push(`Человек ${faceIndex+1}: глаза не определены`);
           return;
@@ -524,8 +539,9 @@ async function renderFrame(scheduleNext = true) {
         ? "Анализируются оба человека отдельно. Направление взгляда приблизительное."
         : "Анализируется один человек. Направление взгляда приблизительное.";
     } else {
-      faceEl.textContent = "Лица не найдены";
-      gazeEl.textContent = "—";
+      faceEl.textContent = "Повторный поиск лица…";
+      gazeEl.textContent = "Ожидание надёжного обнаружения"; 
+      statusEl.textContent = "Лицо пока не подтверждено. Повторяем поиск по увеличенным областям кадра…";
     }
       } else {
         faceEl.textContent = "Face Mesh не загружен";
@@ -622,6 +638,8 @@ async function prepareVideoSource(source, label, isRemote=false) {
     lastMediaPipeTimestamp = 0;
     lastAnalysisVideoTime = -1;
     cachedFaceLandmarks = [];
+    lastGoodFaceLandmarks = [];
+    lastGoodFaceVideoTime = -1;
     faceTracks = [null, null];
 
     statusEl.textContent = `Видео загружено (${label}). Теперь можно обработать его целиком.`;
