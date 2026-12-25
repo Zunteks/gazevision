@@ -144,8 +144,8 @@ async function initModel() {
   candidate.setOptions({
     maxNumFaces: 2,
     refineLandmarks: true,
-    minDetectionConfidence: 0.35,
-    minTrackingConfidence: 0.4
+    minDetectionConfidence: 0.25,
+    minTrackingConfidence: 0.3
   });
   // Legacy Face Mesh fetches WASM/data on the first send(); keep the instance
   // and surface any initialization failure from the first analyzed frame.
@@ -159,7 +159,7 @@ async function initModel() {
   const analysisCtx = analysisCanvas.getContext("2d", { alpha: false, desynchronized: true });
   landmarker = {
     detectForVideo: async sourceVideo => {
-      const maxSide = 720;
+      const maxSide = 960;
       const scale = Math.min(1, maxSide / Math.max(sourceVideo.videoWidth, sourceVideo.videoHeight));
       const w = Math.max(1, Math.round(sourceVideo.videoWidth * scale));
       const h = Math.max(1, Math.round(sourceVideo.videoHeight * scale));
@@ -246,7 +246,7 @@ function drawRay(origin, gaze, color, eyeIndex = 0) {
 
   const ux = gaze.x / mag;
   const uy = gaze.y / mag;
-  const length = Math.min(canvas.width, canvas.height) * (0.30 + 0.12 * Math.min(1, mag));
+  const length = Math.hypot(canvas.width, canvas.height) * 1.15;
   const x2 = Math.max(0, Math.min(canvas.width, origin.x + ux * length));
   const y2 = Math.max(0, Math.min(canvas.height, origin.y + uy * length));
   const dx = x2 - origin.x, dy = y2 - origin.y;
@@ -586,7 +586,7 @@ playBtn.addEventListener("click", async () => {
     // Start one serialized render loop. renderFrame schedules the next frame
     // only after the current Face Mesh request has completed.
     renderFrame();
-    if (landmarker) statusEl.textContent = "Идёт анализ видео… Первые 1,5 секунды смотрите прямо в камеру.";
+    if (landmarker) statusEl.textContent = "Идёт анализ видео… Первые 1,5 секунды — начальная настройка.";
     else statusEl.textContent = "Видео идёт без анализа. Подробности ошибки показаны ниже.";
   } catch (error) {
     console.error("Ошибка запуска:", error);
