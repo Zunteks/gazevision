@@ -24,8 +24,9 @@ jobs:
         run: npm install --no-audit --no-fund
       - name: Assemble same-origin site
         run: |
-          mkdir -p dist/mediapipe
+          mkdir -p dist/mediapipe dist/ai-body-studio
           cp index.html dist/index.html
+          cp ai-body-studio/index.html dist/ai-body-studio/index.html
           cp node_modules/@mediapipe/face_mesh/* dist/mediapipe/
           touch dist/.nojekyll
       - name: Configure Pages
