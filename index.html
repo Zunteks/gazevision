@@ -649,9 +649,14 @@ async function renderFrame(scheduleNext = true) {
 }
 
 calibrateBtn.addEventListener("click", () => {
-  if(!video.src||!video.paused){statusEl.textContent="Поставьте видео на паузу на кадре, где человек смотрит на известный предмет.";return;}
-  if(!latestGazeFeatures){statusEl.textContent="Сначала дождитесь обнаружения лица на этом кадре.";return;}
-  calibrationMode=true;statusEl.textContent="Теперь нажмите на предмет, на который человек смотрит.";
+  if(!video.src){statusEl.textContent="Сначала загрузите видео.";return;}
+  if(!video.paused){statusEl.textContent="Сначала нажмите «Пауза», затем добавьте точку калибровки.";return;}
+  if(!latestGazeFeatures){statusEl.textContent="На этом кадре лицо ещё не проанализировано. Запустите видео на секунду, поставьте на паузу и повторите.";return;}
+  resultVideo.pause();
+  resultVideo.style.display="none";
+  canvas.style.display="block";
+  calibrationMode=true;
+  statusEl.textContent="Режим калибровки включён: нажмите на предмет в кадре. Точка будет сохранена.";
 });
 clearCalibrationBtn.addEventListener("click",()=>{
   calibrationPoints=[];calibratedMapping=null;smoothedCalibratedPoint=null;calibrationMode=false;
@@ -666,7 +671,7 @@ canvas.addEventListener("click",event=>{
   if(px<0||px>1||py<0||py>1)return;
   calibrationPoints.push({features:[...latestGazeFeatures],x:px,y:py});smoothedCalibratedPoint=null;calibrationMode=false;
   const trained=fitCalibration();
-  calibrationHelp.textContent=trained?`Калибровка обучена по ${calibrationPoints.length} точкам. Добавьте точки в разных частях кадра для улучшения.`:`Добавлена точка ${calibrationPoints.length}/5. Нужны ещё ${Math.max(0,5-calibrationPoints.length)} разные точки.`;
+  calibrationHelp.textContent=trained?`Калибровка обучена по ${calibrationPoints.length} точкам. Добавьте точки в разных частях кадра для улучшения.`:`Точка сохранена: ${calibrationPoints.length}/5. Осталось добавить ${Math.max(0,5-calibrationPoints.length)} точки в разных частях кадра.`;
   statusEl.textContent=trained?`Калибровка готова по ${calibrationPoints.length} точкам.`:`Точка сохранена (${calibrationPoints.length}/5). Добавьте следующую.`;
 });
 async function prepareVideoSource(source, label, isRemote=false) {
@@ -823,6 +828,11 @@ loadUrlBtn.addEventListener("click", async () => {
 });
 
 playBtn.addEventListener("click", async () => {
+  // Returning from the processed-result view must restore the interactive
+  // source canvas; calibration clicks are handled on this canvas.
+  resultVideo.pause();
+  resultVideo.style.display = "none";
+  canvas.style.display = "block";
   if (!video.src) {
     statusEl.textContent = "Сначала загрузите видео.";
     return;
