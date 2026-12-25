@@ -554,6 +554,8 @@ async function prepareVideoSource(source, label, isRemote=false) {
     faceTracks = [null, null];
 
     statusEl.textContent = `Видео загружено (${label}). Теперь можно обработать его целиком.`;
+    // Start the full pass automatically as soon as the selected video is ready.
+    exportBtn.click();
   } catch (e) {
     console.error("Ошибка загрузки видео:", e);
     statusEl.textContent = e.message || "Не удалось загрузить видео.";
