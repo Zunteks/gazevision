@@ -257,6 +257,8 @@ async function initModelOnce() {
   // around that person's last position; never fall back to a full-frame search.
   let lockedFace = null;
   let missedLockedFrames = 0;
+  let lockedFaceLost = false;
+  const MAX_MISSED_LOCKED_FRAMES = 15;
   const boundsOf = face => {
     const xs=face.map(p=>p.x), ys=face.map(p=>p.y);
     return {cx:(Math.min(...xs)+Math.max(...xs))/2,cy:(Math.min(...ys)+Math.max(...ys))/2,
@@ -266,6 +268,11 @@ async function initModelOnce() {
     detectForVideo: async sourceVideo => {
       const imageWidth=sourceVideo.videoWidth, imageHeight=sourceVideo.videoHeight;
       let faces=[];
+      // Once the selected face has been lost for long enough, permanently stop
+      // detection for this pass. Never acquire a replacement person mid-video.
+      if (lockedFaceLost) {
+        return {faceLandmarks:[],locked:true,lost:true,missed:missedLockedFrames};
+      }
       if (!lockedFace) {
         const scale=Math.min(1,maxAnalysisSide/Math.max(imageWidth,imageHeight));
         const w=Math.max(1,Math.round(imageWidth*scale)),h=Math.max(1,Math.round(imageHeight*scale));
@@ -323,12 +330,13 @@ async function initModelOnce() {
             missedLockedFrames=0;
           } else missedLockedFrames++;
         } else missedLockedFrames++;
+        if (missedLockedFrames >= MAX_MISSED_LOCKED_FRAMES) lockedFaceLost = true;
       }
-      // If the selected person leaves frame, show no face instead of switching
-      // to another person. The identity lock lasts until a new video is loaded.
-      return {faceLandmarks:faces.slice(0,1),locked:!!lockedFace,missed:missedLockedFrames};
+      // If the selected person disappears, do not switch to anyone else.
+      // After a short grace period, stop searching until tracking is reset.
+      return {faceLandmarks:faces.slice(0,1),locked:!!lockedFace,lost:lockedFaceLost,missed:missedLockedFrames};
     },
-    resetTracking: () => { lockedFace=null; missedLockedFrames=0; }
+    resetTracking: () => { lockedFace=null; missedLockedFrames=0; lockedFaceLost=false; }
   };
   lastMediaPipeTimestamp = 0;
   statusEl.textContent = "MediaPipe Face Mesh подключён. Анализ лица и радужек готов.";
