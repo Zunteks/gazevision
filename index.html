@@ -258,9 +258,9 @@ async function initModelOnce() {
   let lockedFace = null;
   let missedLockedFrames = 0;
   let lockedFaceLost = false;
-  // Keep searching around the last known target for up to 3 seconds.
-  // Brief detector dropouts must not permanently disable face detection.
-  const MAX_MISSED_LOCKED_FRAMES = 90;
+  // Keep searching around the last known target through longer detector dropouts.
+  // At the normal analysis rate this is about 30 seconds; never switch to another person.
+  const MAX_MISSED_LOCKED_FRAMES = 240;
   const boundsOf = face => {
     const xs=face.map(p=>p.x), ys=face.map(p=>p.y);
     return {cx:(Math.min(...xs)+Math.max(...xs))/2,cy:(Math.min(...ys)+Math.max(...ys))/2,
@@ -979,9 +979,11 @@ playBtn.addEventListener("click", async () => {
     }
     const restartingFromBeginning = video.ended || video.currentTime < 0.05;
     if (restartingFromBeginning) {
+      // Explicitly rewind ended media before asking the browser to play it again.
+      if (video.ended) video.currentTime = 0;
       trackingEpoch++;
-      // A replay starts at an earlier timestamp. Discard landmarks and tracking
-      // state from the end of the previous pass, but keep the learned calibration.
+      // A replay starts a fresh tracking pass. Clear every frame-derived cache
+      // and the face lock, while preserving the user's learned gaze calibration.
       landmarker?.resetTracking?.();
       cachedFaceLandmarks = [];
       lastGoodFaceLandmarks = [];
@@ -992,6 +994,11 @@ playBtn.addEventListener("click", async () => {
       smoothedGazes = [{x:0,y:0,initialized:false},{x:0,y:0,initialized:false}];
       smoothedEyeOrigins = [null, null];
       smoothedCalibratedPoint = null;
+      latestGazeFeatures = null;
+      gazeFeatureHistory = [];
+      lastFeatureHistoryTime = -1;
+      lastSmoothVideoTime = null;
+      lastVideoTime = -1;
       lastAnalysisVideoTime = -1;
     } else {
       // Force a fresh detection immediately after resuming from pause.
