@@ -637,7 +637,7 @@ function corrected(t){
   const f=(t-a.time)/(b.time-a.time||1);
   const pts=a.points.map((v,i)=>({x:v.x+(b.points[i].x-v.x)*f,y:v.y+(b.points[i].y-v.y)*f}));
   return [0,2].map(i=>{
-    const o=pts[i],target=pts[i+1],h=Math.min(.5,.30*canvas.width/mainH);
+    const o=pts[i],target=pts[i+1],h=Math.min(.30,.19*canvas.width/mainH);
     return {manual:true,b:{x:o.x,y:o.y+.08*h,w:h*mainH/canvas.width*.8,h},
       eyes:[{x:o.x*canvas.width,y:o.y*mainH}],n:0,dx:(target.x-o.x)*canvas.width,dy:(target.y-o.y)*mainH};
   });
@@ -796,7 +796,7 @@ scanButton.onclick=async()=>{
     await initModel();if(pending)await pending;
     statusEl.textContent="Идёт расчёт. Не закрывайте страницу. После расчёта воспроизведение не требует повторного анализа.";
     for(let i=0;i<total && !stopScan;i++){
-      await seekSample(firstTime+i/sampleRate);
+      await seekSample(Math.max(firstTime+i/sampleRate,Math.min(.01,video.duration/2)));
       if(stopScan)break;
       const faces=await landmarker.pairFrame(video,tracks,marks);
       const assigned=assignFaces(faces,tracks,marks);
@@ -815,7 +815,7 @@ scanButton.onclick=async()=>{
     if(stopScan){progressText.textContent="Расчёт остановлен";samples=[];statusEl.textContent="Расчёт остановлен.";}
     else if(!seen.some(Boolean)){samples=[];statusEl.textContent="Пара не найдена. Укажите оба лица вручную на кадре, где они хорошо видны.";}
     else statusEl.textContent="Готово. Лицо 01 найдено на "+Math.round(100*seen[0]/total)+"% кадров анализа, лицо 02 — на "+Math.round(100*seen[1]/total)+"%. Нажмите «Воспроизвести».";
-    await seekSample(firstTime);
+    await seekSample(Math.max(firstTime,Math.min(.01,video.duration/2)));
   }catch(e){samples=[];statusEl.textContent="Расчёт прерван. "+e.message;}
   finally{
     preparing=false;controls.forEach(el=>el.disabled=false);duoControls();
@@ -1130,6 +1130,10 @@ async function prepareVideoSource(source, label, isRemote=false) {
       if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) onLoaded();
     });
 
+    // Some mobile clips start just after zero and expose an empty first canvas.
+    if(Number.isFinite(video.duration) && video.duration>.05 && video.currentTime===0){
+      try{await seekSample(.01);}catch(e){if(video.readyState<2)throw e;}
+    }
     const outputScale = Math.min(1, 1920 / Math.max(video.videoWidth, video.videoHeight));
     canvas.width = Math.max(1, Math.round(video.videoWidth * outputScale));
     canvas.height = Math.max(1, Math.round(video.videoHeight * outputScale));
@@ -1161,7 +1165,7 @@ async function prepareVideoSource(source, label, isRemote=false) {
     timeline.disabled=!(Number(timeline.max)>0);
     selectBtn.disabled=false;
     duoButton.disabled=false;
-    timeline.value=0;clock.textContent="0.00 с";
+    timeline.value=video.currentTime;clock.textContent=video.currentTime.toFixed(2)+" с";
     video.playbackRate=Number(speed.value);
 
     statusEl.textContent = `Видео загружено (${label}). Нажмите «Воспроизвести» для просмотра и анализа или «Обработать видео целиком» для экспорта.`;
