@@ -28,6 +28,9 @@
     button.secondary { background:#273650; color:var(--text); border:1px solid #3a4b68; }
     button:disabled { opacity:.45; cursor:not-allowed; }
     [hidden]{display:none!important}
+    .names{width:100%;display:flex;flex-wrap:wrap;gap:8px}
+    .names>*{min-width:0;flex:1 1 98px;background:#061113;border:1px solid #305054;border-radius:8px;color:white;padding:10px;font-size:15px}
+    #personA{color:#ffdb42}#personB{color:#44f5ee}
     #duoTools{padding:14px 14px 1px;border-radius:12px;background:#0b1524;border:1px solid #285054;margin-bottom:12px}
     #duoTools .hint{line-height:1.45;font-size:13px;color:#c0cfde}
     #duo{color:#7df3e3;border-color:#427b77}
@@ -45,6 +48,11 @@
     .laser-note { color:#b9c9e8; font-size:12px; margin:8px 0 0; }
     button:focus-visible, input:focus-visible { outline:2px solid #fff; outline-offset:3px; }
     @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}
+    @media(max-width:650px){
+      main{padding:10px!important}.panel{padding:10px}.controls{gap:7px;margin-bottom:12px}
+      .controls button{padding:10px 11px}.names>*{padding:7px;font-size:13px;flex-basis:80px}
+      .stage{border-radius:8px}canvas{max-height:76vh}
+    }
     @media(max-width:650px){ header{align-items:flex-start; flex-direction:column}.stats{grid-template-columns:1fr} }
   </style>
 </head>
@@ -80,8 +88,13 @@
         <button id="prepareDuo">Рассчитать взгляд</button>
         <button id="correct" class="secondary">Задать лучи вручную</button>
         <button id="undo" class="secondary" hidden>Отменить правку</button>
+        <div class="names">
+          <input id="personA" maxlength="16" placeholder="Имя 01" aria-label="Имя первого человека">
+          <input id="personB" maxlength="16" placeholder="Имя 02" aria-label="Имя второго человека">
+          <select id="fitMode" aria-label="Размер кадра"><option value="contain">Весь кадр</option><option value="cover">Заполнить окно</option></select>
+        </div>
         <div class="hint" id="duoHint"></div>
-        <div class="hint">Оценка по глазам или по голове. Кольца означают взгляд примерно прямо. При перекрытии лиц возможны ошибки.</div>
+        <div class="hint">Оценка по глазам или по голове. Кольца означают взгляд примерно прямо. LOCKS — число захватов лица, KEYS — ручных отметок. При перекрытии лиц возможны ошибки.</div>
       </div>
     </div>
     <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
@@ -233,13 +246,13 @@ async function initModelOnce() {
   }
   landmarker = {
     async pairFrame(source,tracks,points){
-      const scale=Math.min(1,960/Math.max(source.videoWidth,source.videoHeight));
+      const scale=Math.min(1,768/Math.max(source.videoWidth,source.videoHeight));
       const W=Math.round(source.videoWidth*scale),H=Math.round(source.videoHeight*scale);
       if(snapshot.width!==W||snapshot.height!==H){snapshot.width=W;snapshot.height=H;}
       buffer.drawImage(source,0,0,W,H);
       // Use one pass for both subjects when possible, and tighter crops for small faces.
       const faces=[];
-      if(!points.length && !tracks.some(b=>b&&b.w*W<100)){
+      if(!points.length || tracks.every(b=>b&&b.w*W>=100)){
         await sendFrame(snapshot);
         faces.push(...(latestResults.multiFaceLandmarks||[]));
         if(!tracks.some(Boolean))return faces;
@@ -470,7 +483,7 @@ function drawRay(origin, gaze, color, eyeIndex = 0, calibratedPoint = null) {
 
   // Мягкий внешний ореол.
   ctx.shadowColor = color;
-  ctx.shadowBlur = 28 * scale;
+
   ctx.strokeStyle = color + "55";
   ctx.lineWidth = haloWidth;
   ctx.beginPath();
@@ -479,7 +492,7 @@ function drawRay(origin, gaze, color, eyeIndex = 0, calibratedPoint = null) {
   ctx.stroke();
 
   // Цветная плотная оболочка.
-  ctx.shadowBlur = 17 * scale;
+
   ctx.strokeStyle = color + "cc";
   ctx.lineWidth = coreWidth * 3.2;
   ctx.beginPath();
@@ -488,7 +501,7 @@ function drawRay(origin, gaze, color, eyeIndex = 0, calibratedPoint = null) {
   ctx.stroke();
 
   // Белое горячее ядро лазера.
-  ctx.shadowBlur = 10 * scale;
+
   ctx.strokeStyle = "rgba(255,255,255,.96)";
   ctx.lineWidth = coreWidth;
   ctx.beginPath();
@@ -594,7 +607,7 @@ const duoButton=document.getElementById("duo"), duoTools=document.getElementById
       scanButton=document.getElementById("prepareDuo"), markButton=document.getElementById("markDuo"),
       duoHint=document.getElementById("duoHint");
 let duo=false, preparing=false, stopScan=false, marking=false, marks=[], samples=[], firstTime=0;
-let mainH=0, topH=0;
+let mainH=0;
 const correctBtn=document.getElementById("correct"),undoBtn=document.getElementById("undo");
 let keys=[],editing=null;
 function manualHint(){
@@ -643,14 +656,17 @@ function corrected(t){
   });
 }
 const colors=["#ffdb42","#44f5ee"];
-const sampleRate=10;
+const sampleRate=8;
 function sizeStage(){
   if(!video.videoWidth)return;
-  const scale=Math.min(duo?Math.min(960/video.videoWidth,1080/video.videoHeight):1920/Math.max(video.videoWidth,video.videoHeight),duo?2:1);
+  if(duo){
+    canvas.width=480;canvas.height=852;
+    mainH=480*video.videoHeight/video.videoWidth;return;
+  }
+  const scale=Math.min(1,1280/Math.max(video.videoWidth,video.videoHeight));
   canvas.width=Math.max(2,2*Math.round(video.videoWidth*scale/2));
   mainH=Math.max(2,2*Math.round(video.videoHeight*scale/2));
-  topH=duo?Math.round(canvas.width*.105):0;
-  canvas.height=mainH+(duo?2*Math.round(canvas.width*.30):0);
+  canvas.height=mainH;
 }
 function duoControls(){
   duoButton.textContent=duo?"Один человек":"Два человека";
@@ -666,6 +682,7 @@ function duoControls(){
   }else if(video.readyState>=2)playBtn.disabled=exportBtn.disabled=false;
 }
 function clearDuo(){
+  for(const field of names)field.value="";
   editing=null;keys=[];correctBtn.textContent="Задать лучи вручную";markButton.disabled=false;
   samples=[];marks=[];marking=false;firstTime=0;
   duoHint.textContent="Выберите двух людей вручную или нажмите «Рассчитать взгляд» для автоматического поиска двух самых крупных лиц. Расчёт начнётся с начала видео.";
@@ -753,16 +770,22 @@ function readSubject(item,previous){
 function sampleAt(t){
   if(!preparing && keys.length){const manual=corrected(t);if(manual)return manual;}
   if(t<firstTime||!samples.length)return [null,null];
-  const pos=(t-firstTime)*sampleRate,i=Math.floor(pos),f=pos-i;
+  let i=0,hi=samples.length;
+  while(i+1<hi){
+    const mid=(i+hi)>>1;
+    if(samples[mid].time<=t)i=mid;else hi=mid;
+  }
+  const f=samples[i+1]?clamp((t-samples[i].time)/(samples[i+1].time-samples[i].time||1),0,1):0;
   const a=samples[i]||samples.at(-1),b=samples[i+1];
-  if(!b)return a;
+  if(!b)return t-a.time>.45?[null,null]:a;
+  if(b.time-a.time>.45)return t-a.time<.15?a:b.time-t<.15?b:[null,null];
   const lerp=(x,y)=>x+(y-x)*f;
   return a.map((v,k)=>{
     const u=b[k];
     if(!u||!v||v.n!==u.n||u.eyes.length!==v.eyes.length)return f<.5?v:u;
     const rect={};
     for(const key of ["x","y","w","h"])rect[key]=lerp(v.b[key],u.b[key]);
-    return {b:rect,n:v.n,dx:lerp(v.dx,u.dx),dy:lerp(v.dy,u.dy),eyes:v.eyes.map((o,j)=>({x:lerp(o.x,u.eyes[j].x),y:lerp(o.y,u.eyes[j].y)}))};
+    return {b:rect,tracks:v.tracks,n:v.n,dx:lerp(v.dx,u.dx),dy:lerp(v.dy,u.dy),eyes:v.eyes.map((o,j)=>({x:lerp(o.x,u.eyes[j].x),y:lerp(o.y,u.eyes[j].y)}))};
   });
 }
 function seekSample(t){
@@ -786,7 +809,7 @@ scanButton.onclick=async()=>{
   pauseSource();trackingEpoch++;preparing=true;stopScan=false;samples=[];
   const controls=[duoButton,markButton,correctBtn,undoBtn,playBtn,pauseBtn,exportBtn,timeline,speed,fileInput,chooseVideoBtn,loadUrlBtn];
   controls.forEach(el=>el.disabled=true);duoControls();
-  const tracks=[null,null],total=Math.ceil((video.duration-firstTime)*sampleRate);
+  const tracks=[null,null],locks=[0,0];
   let seen=[0,0];
   try{
     const test=document.createElement("canvas");
@@ -795,107 +818,160 @@ scanButton.onclick=async()=>{
     gl.getExtension?.("WEBGL_lose_context")?.loseContext?.();
     await initModel();if(pending)await pending;
     statusEl.textContent="Идёт расчёт. Не закрывайте страницу. После расчёта воспроизведение не требует повторного анализа.";
-    for(let i=0;i<total && !stopScan;i++){
-      await seekSample(Math.max(firstTime+i/sampleRate,Math.min(.01,video.duration/2)));
-      if(stopScan)break;
+    const start=Math.max(firstTime,Math.min(.01,video.duration/2));
+    await seekSample(start);
+    let next=start,deadline=performance.now()+12000;
+    while(!stopScan && !video.ended){
+      if(video.currentTime+.002<next){
+        if(performance.now()>deadline)throw Error("Видео не продвигается. Проверьте формат.");
+        await new Promise(resolve=>setTimeout(resolve,12));
+        continue;
+      }
+      const t=video.currentTime,begin=performance.now();
       const faces=await landmarker.pairFrame(video,tracks,marks);
       const assigned=assignFaces(faces,tracks,marks);
       const row=assigned.map((item,k)=>{
-        if(item){tracks[k]=item.b;seen[k]++;}
-        return readSubject(item,samples.at(-1)?.[k]);
+        const previous=samples.at(-1)?.[k];
+        if(item){tracks[k]=item.b;seen[k]++;if(!previous)locks[k]++;}
+        const subject=readSubject(item,previous);
+        if(subject)subject.tracks=locks[k];
+        return subject;
       });
-      samples.push(row);
-      if(i%3===0||i===total-1){
-        framesEl.textContent=String(i+1);timeline.value=video.currentTime;clock.textContent=video.currentTime.toFixed(2)+" с";
-        progressBar.style.width=(i+1)/total*100+"%";
-        progressText.textContent="Расчёт · "+(i+1)+" / "+total;
-        paint();
-      }
+      row.time=t;samples.push(row);
+      const elapsed=performance.now()-begin;
+      const pct=Math.min(100,Math.round((t-firstTime)/(video.duration-firstTime)*100));
+      framesEl.textContent=String(samples.length);timeline.value=t;clock.textContent=t.toFixed(2)+" с";
+      progressBar.style.width=pct+"%";progressText.textContent="Расчёт · "+pct+"%";
+      if(samples.length%2===1)paintDuo(video.currentTime);
+      if(stopScan||video.ended||video.duration-t<.02)break;
+      // Decode forward; adapt the analysis speed to measured inference latency.
+      const rate=clamp(110/Math.max(1,elapsed),.35,1.75);
+      if(samples.length===1 || Math.abs(rate-video.playbackRate)>.25)
+        video.playbackRate=samples.length===1?Math.min(1,rate):.6*video.playbackRate+.4*rate;
+      if(samples.length===1)await video.play();
+      next=t+1/sampleRate;
+      deadline=performance.now()+12000;
     }
+    video.pause();
+    const total=Math.max(1,samples.length);
+    progressBar.style.width="100%";progressText.textContent="Измерений · "+samples.length;
     if(stopScan){progressText.textContent="Расчёт остановлен";samples=[];statusEl.textContent="Расчёт остановлен.";}
     else if(!seen.some(Boolean)){samples=[];statusEl.textContent="Пара не найдена. Укажите оба лица вручную на кадре, где они хорошо видны.";}
     else statusEl.textContent="Готово. Лицо 01 найдено на "+Math.round(100*seen[0]/total)+"% кадров анализа, лицо 02 — на "+Math.round(100*seen[1]/total)+"%. Нажмите «Воспроизвести».";
     await seekSample(Math.max(firstTime,Math.min(.01,video.duration/2)));
   }catch(e){samples=[];statusEl.textContent="Расчёт прерван. "+e.message;}
   finally{
+    video.pause();video.playbackRate=Number(speed.value)||1;
     preparing=false;controls.forEach(el=>el.disabled=false);duoControls();
     timeline.value=video.currentTime;clock.textContent=video.currentTime.toFixed(2)+" с";paint();
   }
 };
-function paintDuo(){
-  const W=canvas.width,H=canvas.height,T=topH,V=mainH,t=video.currentTime;
-  const row=editing?[null,null]:sampleAt(t);
-  const label=(s,x,y,color,size=.029,align="left")=>{
-    ctx.font="bold "+Math.round(W*size)+"px monospace";ctx.fillStyle=color;
-    ctx.textAlign=align;ctx.fillText(s,x,y);
-  };
-  function ring(x,y,r,c){
-    ctx.strokeStyle=c;ctx.lineWidth=W*.003;
-    ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.stroke();
-    ctx.beginPath();ctx.moveTo(x-r*1.35,y);ctx.lineTo(x+r*1.35,y);
-    ctx.moveTo(x,y-r*1.35);ctx.lineTo(x,y+r*1.35);ctx.stroke();
+const names=[document.getElementById("personA"),document.getElementById("personB")];
+const fitMode=document.getElementById("fitMode");
+function scene(){
+  const scale=fitMode.value==="cover"?Math.max(1,424/mainH):Math.min(1,424/mainH);
+  const w=480*scale,h=mainH*scale;
+  return {x:(480-w)/2,y:319-h/2,w,h};
+}
+for(const field of [...names,fitMode])field.oninput=()=>{if(duo&&video.paused)paint();};
+function paintDuo(t=video.currentTime){
+  const row=editing?[null,null]:sampleAt(t),view=scene();
+  const sw=video.videoWidth,sh=video.videoHeight;
+  const X=x=>view.x+x*view.w,Y=y=>view.y+y*view.h;
+  const white="#eff6f6",grey="#91a2a3",aqua=colors[1];
+  function label(s,x,y,c,size,align="left",bold=false,max=440){
+    ctx.font=(bold?"700 ":"")+size+"px "+(bold?"Arial, sans-serif":"monospace");
+    ctx.fillStyle=c;ctx.textAlign=align;ctx.fillText(s,x,y,max);
   }
-  ctx.save();ctx.fillStyle="#051216";ctx.fillRect(0,0,W,H);
-  label("GAZE / DUO",W*.03,T*.66,colors[1],.04);
-  label(String(Math.floor(t/60)).padStart(2,"0")+":"+(t%60).toFixed(2).padStart(5,"0"),W*.97,T*.66,"#f1ffff",.036,"right");
-  ctx.drawImage(video,0,T,W,V);
-  ctx.save();ctx.beginPath();ctx.rect(0,T,W,V);ctx.clip();
-  if(editing)editing.forEach((p,k)=>ring(p.x*W,T+p.y*V,W*.017,colors[Math.floor(k/2)]));
-  else if(!samples.length&&!keys.length)marks.forEach((p,k)=>ring(p.x*W,T+p.y*V,W*.023,colors[k]));
-
-  row.forEach((v,k)=>{
-    if(!v||!v.eyes.length)return;
-    const c=colors[k],mag=Math.hypot(v.dx,v.dy);
-    for(const o of v.eyes){
-      const x=o.x,y=T+o.y;
-      if(mag<.075){ring(x,y,W*.012,c);continue;}
-      const dx=v.dx/mag,dy=v.dy/mag;
-      const len=Math.max(0,Math.min(v.manual?mag:W*.48,dx>0?(W-x)/dx:dx<0?-x/dx:Infinity,dy>0?(T+V-y)/dy:dy<0?(T-y)/dy:Infinity));
-      ctx.lineCap="round";
-      ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+len*dx,y+len*dy);
-      for(const [w,col] of [[.017,c+"28"],[.007,c],[.002,"#ffffff"]]){
-        ctx.lineWidth=W*w;ctx.strokeStyle=col;ctx.stroke();
-      }
-      ring(x+len*dx,y+len*dy,W*.009,c);
+  function ring(x,y,r,c,width=1.5){
+    ctx.strokeStyle=c;ctx.lineWidth=width;ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);
+    for(let d of [-1,1]){
+      ctx.moveTo(x+r*.6*d,y);ctx.lineTo(x+r*1.12*d,y);
+      ctx.moveTo(x,y+r*.6*d);ctx.lineTo(x,y+r*1.12*d);
     }
+    ctx.stroke();
+  }
+  function corners(x,y,w,h,c,len=16,thick=2){
+    ctx.strokeStyle=c;ctx.lineWidth=thick;ctx.beginPath();
+    for(let i=0;i<2;i++)for(let j=0;j<2;j++){
+      const a=x+i*w,b=y+j*h;
+      ctx.moveTo(a+(1-2*i)*len,b);ctx.lineTo(a,b);ctx.lineTo(a,b+(1-2*j)*len);
+    }
+    ctx.stroke();
+  }
+  const time=s=>String(Math.floor(s/60)).padStart(2,"0")+":"+(s%60).toFixed(2).padStart(5,"0");
+  ctx.save();ctx.fillStyle="#050f11";ctx.fillRect(0,0,480,852);
+  label("GAZE TRACKER",20,33,grey,14);
+  label("GAZEVISION",459,33,grey,14,"right");
+  ring(36,66,14,aqua,2.5);
+  label(preparing?"SCANNING":editing||marking?"SELECT":row.some(v=>v?.manual)?"MANUAL":"SCANNING",64,73,aqua,22,"left",true);
+  label(time(t),459,73,white,22,"right");
+  ctx.save();ctx.beginPath();ctx.rect(0,107,480,424);ctx.clip();
+  ctx.drawImage(video,view.x,view.y,view.w,view.h);
+  if(editing||(!samples.length&&!keys.length)) (editing||marks).forEach((p,k)=>ring(X(p.x),Y(p.y),9,colors[editing?Math.floor(k/2):k],2));
+  row.forEach((v,k)=>{
+    if(!v?.eyes.length)return;
+    const c=colors[k],mag=Math.hypot(v.dx,v.dy);
+    const ox=v.eyes.reduce((s,o)=>s+X(o.x/480),0)/v.eyes.length;
+    const oy=v.eyes.reduce((s,o)=>s+Y(o.y/mainH),0)/v.eyes.length;
+    if(mag<.075){ring(ox,oy,8,c);return;}
+    const dx=v.dx/mag,dy=v.dy/mag;
+    const edge=(x,d,low,high)=>d>0?(high-x)/d:d<0?(low-x)/d:Infinity;
+    const length=Math.max(0,Math.min(v.manual?mag*view.w/480:305,
+      edge(ox,dx,Math.max(0,view.x)+6,Math.min(480,view.x+view.w)-6),
+      edge(oy,dy,Math.max(107,view.y)+6,Math.min(531,view.y+view.h)-6)));
+    const tx=ox+dx*length,ty=oy+dy*length;
+    ctx.lineCap="round";
+    ctx.beginPath();
+    for(const o of v.eyes){
+      const x=X(o.x/480),y=Y(o.y/mainH);
+      ctx.moveTo(x,y);ctx.lineTo(tx,ty);
+      const glow=ctx.createRadialGradient(x,y,0,x,y,17);
+      glow.addColorStop(0,"#fff");glow.addColorStop(.28,c+"de");glow.addColorStop(1,c+"00");
+      ctx.fillStyle=glow;ctx.fillRect(x-17,y-17,34,34);
+    }
+    for(const [w,col] of [[13,c+"18"],[8,c+"39"],[4,c+"ca"],[1.45,"#fffdea"]]){
+      ctx.lineWidth=w;ctx.strokeStyle=col;ctx.stroke();
+    }
+    ring(tx,ty,7,c,1.3);
   });
-  ctx.restore();
-  if(exporting && row.some(v=>v?.eyes.length))overlayFrames++;
+  const fade=ctx.createLinearGradient(0,107,0,531);
+  fade.addColorStop(0,"#050f11c0");fade.addColorStop(.08,"#050f1100");
+  fade.addColorStop(.9,"#050f1100");fade.addColorStop(1,"#050f11d9");
+  ctx.fillStyle=fade;ctx.fillRect(0,107,480,424);ctx.restore();
+  corners(20,113,441,411,"#ccd9dac0",14,1.6);
+  if(exporting&&row.some(v=>v?.eyes.length))overlayFrames++;
   const labels=[];
   row.forEach((v,k)=>{
-    const x=W*(.025+k*.49),y=T+V+W*.085,w=W*.46,h=W*.296,c=colors[k];
-    const state=!v?(samples.length?"ПОИСК":"—"):v.manual?"ВРУЧНУЮ":!v.eyes.length?"ГЛАЗА СКРЫТЫ":!v.n?"ПО ГОЛОВЕ":v.n===1?"ОДИН ГЛАЗ":"ОБА ГЛАЗА";
-    labels.push(state);
-    label("ЛИЦО 0"+(k+1),x,y-W*.025,c,.032);
-    ctx.fillStyle="#10252b";ctx.fillRect(x,y,w,h);
+    const x=20+k*225,y=592,w=216,h=161,c=colors[k];
+    const state=!v?"SEARCHING":v.manual?"MANUAL":!v.eyes.length?"EYES HIDDEN":!v.n?"HEAD POSE":Math.hypot(v.dx,v.dy)<.075?"CENTER":"TRACKING";
+    labels.push(!v?"Поиск":v.manual?"Вручную":!v.eyes.length?"Глаза скрыты":!v.n?"По голове":v.n===1?"Один глаз":"Оба глаза");
+    label((names[k].value||("FACE 0"+(k+1))).trim().toUpperCase(),x,569,white,18,"left",true,133);
+    const count=v?.manual?keys.filter(q=>q.time<=t+.001).length:(v?.tracks||0);
+    label((v?.manual?"KEYS ":"LOCKS ")+String(count).padStart(2,"0"),x+w-2,569,c,13,"right");
+    ctx.fillStyle="#102426";ctx.fillRect(x,y,w,h);
     if(v){
-      const b=v.b,sw=video.videoWidth,sh=video.videoHeight;
-      const ch=Math.min(sh,sw*h/w,Math.max(b.h*sh*1.35,b.w*sw*h/w*1.45)),cw=ch*w/h;
+      const b=v.b,ch=Math.min(sh,sw*h/w,Math.max(b.h*sh*1.05,b.w*sw*h/w*1.11)),cw=ch*w/h;
       const sx=clamp(b.x*sw-cw/2,0,sw-cw),sy=clamp(b.y*sh-ch/2,0,sh-ch);
       ctx.drawImage(video,sx,sy,cw,ch,x,y,w,h);
-      for(const o of v.eyes){
-        const ox=x+(o.x/W*sw-sx)*w/cw,oy=y+(o.y/V*sh-sy)*h/ch;
-        if(ox>x && ox<x+w && oy>y && oy<y+h)ring(ox,oy,W*.012,c);
-      }
-    }else label("—",x+w/2,y+h*.54,"#729299",.05,"center");
-    ctx.strokeStyle=c;ctx.lineWidth=.004*W;
-    for(const i of [0,1])for(const j of [0,1]){
-      const a=x+i*w,b=y+j*h;
-      ctx.beginPath();ctx.moveTo(a+(1-2*i)*W*.035,b);ctx.lineTo(a,b);ctx.lineTo(a,b+(1-2*j)*W*.035);ctx.stroke();
-    }
-    label(state,x,y+h+.047*W,c,.027);
+      const mx=v.eyes.length?v.eyes.reduce((s,o)=>s+o.x/480,0)/v.eyes.length:b.x;
+      const my=v.eyes.length?v.eyes.reduce((s,o)=>s+o.y/mainH,0)/v.eyes.length:b.y;
+      corners(x+clamp((mx*sw-sx)*w/cw,69,147)-63,y+clamp((my*sh-sy)*h/ch,34,127)-27,126,54,c,9,1.8);
+    }else label("—",x+108,y+89,grey,24,"center");
+    corners(x,y,w,h,c,17,3);label(state,x+8,777,c,15,"left",true);ring(x+w-16,772,8,c,1.4);
   });
-  ctx.fillStyle="#234148";ctx.fillRect(.025*W,H-W*.044,.95*W,W*.006);
-  ctx.fillStyle=colors[1];ctx.fillRect(.025*W,H-W*.044,.95*W*(t/video.duration||0),W*.006);
+  ctx.fillStyle="#29393a";ctx.fillRect(20,805,441,3);
+  ctx.fillStyle=aqua;ctx.fillRect(20,805,441*(t/video.duration||0),3);
+  label(row.some(v=>v?.manual)?"SIMULATED GAZE":"ESTIMATED GAZE",20,832,grey,13);
+  label("TIME "+time(t)+" / "+time(video.duration||0),460,832,grey,13,"right");
   ctx.restore();
   const detected=row.filter(Boolean).length+" из 2",info=labels.join(" / ");
   if(faceEl.textContent!==detected)faceEl.textContent=detected;
   if(gazeEl.textContent!==info)gazeEl.textContent=info;
 }
-
-function paint(){
+function paint(time=video.currentTime){
   if(video.readyState<2)return;
-  if(duo)return paintDuo();
+  if(duo)return paintDuo(time);
   ctx.drawImage(video,0,0,canvas.width,canvas.height);
   if(!overlay||calibrationMode||selecting)return;
   if(Math.abs(video.currentTime-overlay.t)>.23){
@@ -942,27 +1018,54 @@ async function analyze(point=null){
   })();
   return pending;
 }
-async function renderFrame(scheduleNext=true){
-  if(video.readyState>=2 && !video.seeking && (video.currentTime!==lastVideoTime || forceRenderFrame)){
+let videoFrameId=null,lastUiTime=-1,frameTimer=null,fallbackFrames=false;
+function cancelLoop(){
+  clearTimeout(frameTimer);
+  cancelAnimationFrame(rafId);
+  if(videoFrameId!==null)video.cancelVideoFrameCallback?.(videoFrameId);
+  videoFrameId=null;
+}
+function nextFrame(fn){
+  if(video.requestVideoFrameCallback && !fallbackFrames){
+    videoFrameId=video.requestVideoFrameCallback((now,meta)=>{
+      clearTimeout(frameTimer);videoFrameId=null;fn(meta.mediaTime);
+    });
+    frameTimer=setTimeout(()=>{
+      if(videoFrameId===null)return;
+      video.cancelVideoFrameCallback?.(videoFrameId);videoFrameId=null;
+      if(!video.paused&&!video.ended){fallbackFrames=true;fn(video.currentTime);}
+    },280);
+  }else{
+    const step=()=>{
+      if(video.paused||video.ended)return;
+      if(Math.abs(video.currentTime-lastVideoTime)<.031)rafId=requestAnimationFrame(step);
+      else fn(video.currentTime);
+    };
+    rafId=requestAnimationFrame(step);
+  }
+}
+async function renderFrame(scheduleNext=true,time=video.currentTime){
+  if(video.readyState>=2 && !video.seeking && (time!==lastVideoTime || forceRenderFrame)){
     forceRenderFrame=false;
-    lastVideoTime=video.currentTime;
-    timeline.value=lastVideoTime;
-    clock.textContent=lastVideoTime.toFixed(2)+" с";
+    lastVideoTime=time;
+    if(Math.abs(time-lastUiTime)>.095){
+      timeline.value=time;clock.textContent=time.toFixed(2)+" с";lastUiTime=time;
+    }
     if(!duo && landmarker && !pending && !calibrationMode && !selecting &&
-       (lastAnalysisVideoTime<0 || lastVideoTime-lastAnalysisVideoTime>=.055))analyze();
-    paint();
+       (lastAnalysisVideoTime<0 || lastVideoTime-lastAnalysisVideoTime>=.09))analyze();
+    paint(time);
   }
   if (exporting && Number.isFinite(video.duration) && video.duration > 0) {
     const pct = Math.min(100, Math.round(video.currentTime / video.duration * 100));
     progressBar.style.width = pct + "%";
     progressText.textContent = `Обработано ${pct}% · ${video.currentTime.toFixed(1)} из ${video.duration.toFixed(1)} сек. · измерений: ${frameCount}`;
   }
-  if (scheduleNext && !video.paused && !video.ended) rafId=requestAnimationFrame(renderFrame);
+  if (scheduleNext && !video.paused && !video.ended) nextFrame(t=>renderFrame(true,t));
 }
 
 function pauseSource(){
   video.pause();
-  cancelAnimationFrame(rafId);
+  cancelLoop();
   resultVideo.pause();
   resultVideo.style.display="none";
   canvas.style.display="block";
@@ -983,6 +1086,7 @@ video.onseeked=()=>{
 };
 video.onended=()=>{
   if(!exporting && !preparing){
+    cancelLoop();
     if(duo)paint();
     timeline.value=video.currentTime;
     clock.textContent=video.currentTime.toFixed(2)+" с";
@@ -1025,9 +1129,11 @@ canvas.addEventListener("click",async event=>{
   const drawnW=canvas.width*scale,drawnH=canvas.height*scale,offsetX=(rect.width-drawnW)/2,offsetY=(rect.height-drawnH)/2;
   const px=(event.clientX-rect.left-offsetX)/drawnW,py=(event.clientY-rect.top-offsetY)/drawnH;
   if(px<0||px>1||py<0||py>1)return;
-  if(duo && editing)return addKeyPoint(px,(py*canvas.height-topH)/mainH);
-  if(duo)return markPerson(px,(py*canvas.height-topH)/mainH);
-
+  if(duo){
+    const r=scene(),x=(px*480-r.x)/r.w,y=(py*852-r.y)/r.h;
+    if(x<0||x>1||y<0||y>1||py*852<107||py*852>531)return;
+    return editing?addKeyPoint(x,y):markPerson(x,y);
+  }
   if(selecting){
     const epoch=++trackingEpoch;
     try{
@@ -1082,7 +1188,7 @@ async function prepareVideoSource(source, label, isRemote=false) {
   anchor=null;anchorTime=0;resetPass();clearDuo();duo=false;duoButton.disabled=true;duoControls();
   timeline.disabled=selectBtn.disabled=true;
   calibrationPoints=[];calibratedMapping=null;
-  cancelAnimationFrame(rafId);
+  cancelLoop();
   rafId = null;
   calibrateBtn.disabled = true; clearCalibrationBtn.disabled = true;
   calibrationHelp.textContent = "Для нового видео выполните калибровку заново: минимум девять точек, на которые человек точно смотрит.";
@@ -1134,7 +1240,7 @@ async function prepareVideoSource(source, label, isRemote=false) {
     if(Number.isFinite(video.duration) && video.duration>.05 && video.currentTime===0){
       try{await seekSample(.01);}catch(e){if(video.readyState<2)throw e;}
     }
-    const outputScale = Math.min(1, 1920 / Math.max(video.videoWidth, video.videoHeight));
+    const outputScale = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
     canvas.width = Math.max(1, Math.round(video.videoWidth * outputScale));
     canvas.height = Math.max(1, Math.round(video.videoHeight * outputScale));
     ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -1264,7 +1370,7 @@ playBtn.addEventListener("click", async () => {
     calibrateBtn.disabled = false;
     clearCalibrationBtn.disabled = false;
     await video.play();
-    cancelAnimationFrame(rafId);
+    cancelLoop();
     lastVideoTime = -1;
     // Playback stays independent of the serialized inference queue.
     renderFrame();
@@ -1294,7 +1400,7 @@ exportBtn.addEventListener("click", async () => {
 
   const busy=value=>{
     exporting=value;
-    for(const el of [duoButton,markButton,scanButton,correctBtn,undoBtn,playBtn,pauseBtn,exportBtn,calibrateBtn,clearCalibrationBtn,selectBtn,timeline,speed,chooseVideoBtn,loadUrlBtn,fileInput])el.disabled=value;
+    for(const el of [...names,fitMode,duoButton,markButton,scanButton,correctBtn,undoBtn,playBtn,pauseBtn,exportBtn,calibrateBtn,clearCalibrationBtn,selectBtn,timeline,speed,chooseVideoBtn,loadUrlBtn,fileInput])el.disabled=value;
     if(!value){video.playbackRate=Number(speed.value);if(duo)duoControls();}
   };
   busy(true);
@@ -1324,16 +1430,14 @@ exportBtn.addEventListener("click", async () => {
   let stream;
   try { stream=canvas.captureStream(30); }
   catch(e){busy(false);statusEl.textContent=e.message;return;}
-  const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
-    ? "video/webm;codecs=vp9"
-    : (MediaRecorder.isTypeSupported("video/webm;codecs=vp8") ? "video/webm;codecs=vp8" : "video/webm");
+  const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp8") ? "video/webm;codecs=vp8" : "video/webm";
 
   let failed=false;
   const finishExport = () => {
     video.removeEventListener("ended",finishExport);
     if (recorder && recorder.state !== "inactive") recorder.stop();
     stream.getTracks().forEach(track => track.stop());
-    cancelAnimationFrame(rafId);
+    cancelLoop();
     rafId = null;
   };
 
@@ -1380,14 +1484,14 @@ exportBtn.addEventListener("click", async () => {
     recorder.start(250);
     await video.play();
 
-    const exportLoop = async () => {
+    const exportLoop = async (time=video.currentTime) => {
       if (!exporting) return;
-      await renderFrame(false);
+      await renderFrame(false,time);
       if (video.ended) {
         finishExport();
         return;
       }
-      if (exporting) rafId = requestAnimationFrame(exportLoop);
+      if (exporting) nextFrame(exportLoop);
     };
     exportLoop();
   } catch (error) {
