@@ -1533,17 +1533,98 @@ downloadResultBtn.addEventListener("click", () => {
   document.body.appendChild(a); a.click(); a.remove();
 });
 
-exportBtn.addEventListener("click", async () => {
-  if (!video.src || exporting) return;
-  if (!("MediaRecorder" in window) || !canvas.captureStream) {
-    statusEl.textContent = "Экспорт не поддерживается этим браузером. Попробуйте актуальный Chrome или Edge.";
-    return;
+// A small, video-only WebM writer. Use 1 ms ticks, a 25 fps duration and
+// independent clusters starting on VP8 keyframes. This keeps the edit on its
+// source timeline even when rendering or recording is slower than playback.
+function duoWebM(){
+  const bytes=(value,n=1)=>{
+    const a=new Uint8Array(n);
+    for(let i=n-1;i>=0;i--){a[i]=value&255;value=Math.floor(value/256);}
+    return a;
+  };
+  const id=v=>bytes(v,v>0xffffff?4:v>65535?3:v>255?2:1);
+  function element(tag,...data){
+    const size=data.reduce((s,d)=>s+(d.size??d.byteLength??d.length),0);
+    let len=1;
+    while(size>=2**(7*len)-1)len++;
+    return new Blob([id(tag),bytes(2**(7*len)+size,len),...data]);
   }
+  const header=element(0x1a45dfa3,element(0x4286,bytes(1)),element(0x42f7,bytes(1)),
+    element(0x42f2,bytes(4)),element(0x42f3,bytes(8)),element(0x4282,"webm"),
+    element(0x4287,bytes(2)),element(0x4285,bytes(2)));
+  const tracks=element(0x1654ae6b,element(0xae,element(0xd7,bytes(1)),element(0x73c5,bytes(1)),
+    element(0x83,bytes(1)),element(0x86,"V_VP8"),element(0x23e383,bytes(1e9/FPS,4)),
+    element(0xe0,element(0xb0,bytes(480,2)),element(0xba,bytes(852,2)))));
+  const clusters=[];
+  let blocks=[],base=0,count=0;
+  function flush(){
+    if(blocks.length)clusters.push(element(0x1f43b675,element(0xe7,bytes(base,4)),...blocks));
+    blocks=[];
+  }
+  return {
+    add(chunk){
+      const key=chunk.type==="key",stamp=Math.round(chunk.timestamp/1000);
+      if(stamp!==count*(1000/FPS)||(!count&&!key))throw Error("Пропуск при кодировании видео.");
+      if(key){flush();base=stamp;}
+      const frame=new Uint8Array(chunk.byteLength);chunk.copyTo(frame);
+      blocks.push(element(0xa3,bytes(0x81),bytes(stamp-base,2),bytes(key?128:0),frame));
+      count++;
+    },
+    finish(expected){
+      if(count!==expected)throw Error("Получены не все кадры.");
+      flush();
+      const ms=new DataView(new ArrayBuffer(8));ms.setFloat64(0,count*1000/FPS);
+      const info=element(0x1549a966,element(0x2ad7b1,bytes(1000000,3)),element(0x4489,ms),
+        element(0x4d80,"GazeVision"),element(0x5741,"GazeVision"));
+      return new Blob([header,element(0x18538067,info,tracks,...clusters)],{type:"video/webm"});
+    }
+  };
+}
+let cancelEncoding=false;
+async function encodeDuo(config){
+  const total=Math.max(1,Math.round(video.duration*FPS));
+  const mux=duoWebM();
+  let failure=null;
+  const encoder=new VideoEncoder({
+    output(chunk){try{mux.add(chunk);}catch(e){failure=e;}},
+    error(e){failure=e;}
+  });
+  const duration=1e6/FPS;
+  try{
+    encoder.configure(config);
+    for(let i=0;i<total;i++){
+      if(cancelEncoding)return null;
+      if(failure)throw failure;
+      const t=i/FPS;
+      await seekSample(Math.min(t+.01,video.duration-.00001));
+      if(cancelEncoding)return null;
+      paint(t);
+      const frame=new VideoFrame(canvas,{timestamp:i*duration,duration});
+      try{encoder.encode(frame,{keyFrame:i%(2*FPS)===0});}
+      finally{frame.close();}
+      if(encoder.encodeQueueSize>8)await encoder.flush();
+      if(i%3===0){
+        timeline.value=t;clock.textContent=t.toFixed(2)+" с";
+        progressBar.style.width=(100*(i+1)/total)+"%";
+        progressText.textContent="Экспорт · "+(i+1)+" / "+total+" · 25 кадров/с";
+      }
+    }
+    await encoder.flush();
+    if(failure)throw failure;
+    return cancelEncoding?null:mux.finish(total);
+  }finally{if(encoder.state!=="closed")encoder.close();}
+}
 
+exportBtn.addEventListener("click", async () => {
+  if (!video.src)return;
+  if(exporting){cancelEncoding=true;return;}
+  const fallback=("MediaRecorder" in window)&&canvas.captureStream;
+  const config={codec:"vp8",width:480,height:852,framerate:FPS,bitrate:3400000,latencyMode:"quality"};
+  const oldText=exportBtn.textContent;
   const busy=value=>{
     exporting=value;
     for(const el of [...names,...targetControls,fitMode,duoButton,markButton,scanButton,correctBtn,undoBtn,playBtn,pauseBtn,exportBtn,calibrateBtn,clearCalibrationBtn,selectBtn,timeline,speed,chooseVideoBtn,loadUrlBtn,fileInput])el.disabled=value;
-    if(!value){video.playbackRate=Number(speed.value);if(duo)duoControls();}
+    if(!value){exportBtn.textContent=oldText;video.playbackRate=Number(speed.value);if(duo)duoControls();}
   };
   busy(true);
   pauseSource();
@@ -1570,6 +1651,40 @@ exportBtn.addEventListener("click", async () => {
   resultVideo.style.display = "none";
   canvas.style.display = "block";
   downloadResultBtn.style.display = "none";
+  const showResult=blob=>{
+      if (processedBlobUrl) URL.revokeObjectURL(processedBlobUrl);
+      processedBlobUrl = URL.createObjectURL(blob);
+      resultVideo.src = processedBlobUrl;
+      resultVideo.style.display = "block";
+      canvas.style.display = "none";
+      downloadResultBtn.style.display = "inline-flex";
+      busy(false);
+      exportBtn.disabled = false;
+      timeline.value=video.duration;clock.textContent=video.duration.toFixed(2)+" с";
+      progressBar.style.width = "100%";
+      progressText.textContent = `Готово · отрисовано кадров: ${renderedFrames}`;
+      statusEl.textContent = overlayFrames ? "Обработка завершена. Проверьте результат перед скачиванием." : "Внимание! В видео нет отметок взгляда. Проверьте выбор лица и видимость глаз.";
+  };
+  if(duo && window.VideoEncoder && window.VideoFrame && Number.isFinite(video.duration) && video.duration>0){
+    try{
+      const support=await VideoEncoder.isConfigSupported(config);
+      if(support.supported){
+        cancelEncoding=false;
+        exportBtn.textContent="Остановить экспорт";exportBtn.disabled=false;
+        statusEl.textContent="Сохраняем 25 кадров в секунду. Скорость обработки не меняет темп готового видео.";
+        overlayFrames=0;
+        const blob=await encodeDuo(config);
+        if(blob){showResult(blob);return;}
+        busy(false);statusEl.textContent="Экспорт остановлен.";return;
+      }
+    }catch(error){
+      if(!fallback){busy(false);statusEl.textContent="Ошибка экспорта. "+error.message;return;}
+      exportBtn.textContent=oldText;exportBtn.disabled=true;renderedFrames=0;
+      diagnosticEl.textContent="Покадровый экспорт недоступен. Используется запись при воспроизведении. "+error.message;
+    }
+  }
+  if(!fallback){busy(false);statusEl.textContent="Экспорт не поддерживается этим браузером.";return;}
+  if(duo)statusEl.textContent="Запись при воспроизведении. На медленных устройствах возможны пропуски кадров.";
   let stream;
   try { stream=canvas.captureStream(duo?25:30); }
   catch(e){busy(false);statusEl.textContent=e.message;return;}
@@ -1598,18 +1713,7 @@ exportBtn.addEventListener("click", async () => {
     recorder.onstop = () => {
       if(failed || !recordedChunks.length){busy(false); statusEl.textContent="Запись не завершена.";return;}
       const blob = new Blob(recordedChunks, { type: mime });
-      if (processedBlobUrl) URL.revokeObjectURL(processedBlobUrl);
-      processedBlobUrl = URL.createObjectURL(blob);
-      resultVideo.src = processedBlobUrl;
-      resultVideo.style.display = "block";
-      canvas.style.display = "none";
-      downloadResultBtn.style.display = "inline-flex";
-      busy(false);
-      exportBtn.disabled = false;
-      timeline.value=video.duration;clock.textContent=video.duration.toFixed(2)+" с";
-      progressBar.style.width = "100%";
-      progressText.textContent = `Готово · отрисовано кадров: ${renderedFrames}`;
-      statusEl.textContent = overlayFrames ? "Обработка завершена. Проверьте результат перед скачиванием." : "Внимание! В видео нет отметок взгляда. Проверьте выбор лица и видимость глаз.";
+      showResult(blob);
     };
 
 
