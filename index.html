@@ -83,7 +83,7 @@
     <button id="downloadResult" class="secondary" style="display:none">Скачать готовое видео</button>
     <p id="diagnostic" class="note" style="color:#ffb6a8;overflow-wrap:anywhere" aria-live="polite"></p>
     <p class="note">Для наиболее стабильного результата в кадре должен быть один хорошо различимый человек. Без калибровки направление взгляда приблизительное; калибровка помогает привязать направление взгляда к точкам именно этого видео.</p>
-    <p class="note" id="calibrationHelp">Калибровка: найдите кадр, где человек смотрит на заметный объект, и поставьте видео на паузу. Нажмите «Добавить точку калибровки», затем щёлкните по этому объекту. Для следующей точки перемотайте/проиграйте видео до другого момента, когда взгляд направлен на другой объект, снова поставьте на паузу и добавьте точку. Нужно минимум 5 разных направлений взгляда. После калибровки нажмите «Воспроизвести», чтобы лазеры отслеживали взгляд в движении.</p>
+    <p class="note" id="calibrationHelp">Калибровка: найдите кадр, где человек смотрит на заметный объект, и поставьте видео на паузу. Нажмите «Добавить точку калибровки», затем щёлкните по этому объекту. Для следующей точки перемотайте/проиграйте видео до другого момента, когда взгляд направлен на другой объект, снова поставьте на паузу и добавьте точку. Нужно минимум 9 разных направлений взгляда: центр и точки по краям кадра. После калибровки нажмите «Воспроизвести», чтобы лазеры отслеживали взгляд в движении.</p>
     <p class="laser-note">Лазеры плавно выходят из области глаз. После калибровки их конечная точка показывает оценку места взгляда в кадре; без калибровки луч показывает только приблизительное направление. Это экспериментальная оценка, а не медицинское или профессиональное eye-tracking оборудование.</p>
     <p class="note"><strong>О ссылках:</strong> вставляйте прямой адрес видеофайла (например, MP4 или WebM). Обычная ссылка на страницу сайта не равна ссылке на сам видеофайл: браузер не позволяет этой странице произвольно скачивать видео с чужих сайтов из-за ограничений безопасности (CORS), авторизации и DRM. Для YouTube, TikTok и подобных сервисов понадобится отдельная серверная интеграция; текущая версия не обходит защиту и не скачивает видео с таких страниц. Видео по прямой ссылке обрабатывается в браузере, если хостинг разрешает воспроизведение и доступ к кадрам.</p>
   </section>
@@ -330,14 +330,17 @@ function estimateHeadPose(pts) {
 }
 function eyeGaze(pts, irisIds, cornerA, cornerB, upperId, lowerId) {
   const iris = irisIds.map(i => pts[i]);
-  const cx = iris.reduce((s,p)=>s+p.x,0)/iris.length;
-  const cy = iris.reduce((s,p)=>s+p.y,0)/iris.length;
+  const cx = iris.reduce((sum, point) => sum + point.x, 0) / iris.length;
+  const cy = iris.reduce((sum, point) => sum + point.y, 0) / iris.length;
   const a = pts[cornerA], b = pts[cornerB], up = pts[upperId], low = pts[lowerId];
   const minX = Math.min(a.x,b.x), maxX = Math.max(a.x,b.x);
   const minY = Math.min(up.y,low.y), maxY = Math.max(up.y,low.y);
-  const nx = Math.max(0,Math.min(1,(cx-minX)/(maxX-minX || 1)));
-  const ny = Math.max(0,Math.min(1,(cy-minY)/(maxY-minY || 1)));
-  return { x: (nx-.5)*2, y: (ny-.5)*2, center:{x:(a.x+b.x)/2,y:(up.y+low.y)/2} };
+  const width = maxX - minX, height = maxY - minY;
+  if (width < 0.012 || height < 0.0025) return null;
+  const nx = (cx - minX) / width, ny = (cy - minY) / height;
+  if (nx < -0.12 || nx > 1.12 || ny < -0.35 || ny > 1.35) return null;
+  return { x: Math.max(-1,Math.min(1,(nx-.5)*2)), y: Math.max(-1,Math.min(1,(ny-.5)*2)),
+    center:{x:(a.x+b.x)/2,y:(up.y+low.y)/2} };
 }
 
 function solveLinearSystem(matrix, vector) {
@@ -353,12 +356,26 @@ function solveLinearSystem(matrix, vector) {
   return a.map(row=>row[n]);
 }
 function fitCalibration() {
-  if(calibrationPoints.length<5){calibratedMapping=null;return false;}
-  const n=5, xtx=Array.from({length:n},()=>Array(n).fill(0)), bx=Array(n).fill(0), by=Array(n).fill(0);
-  for(const sample of calibrationPoints){const f=sample.features;for(let i=0;i<n;i++){bx[i]+=f[i]*sample.x;by[i]+=f[i]*sample.y;for(let j=0;j<n;j++)xtx[i][j]+=f[i]*f[j];}}
-  for(let i=0;i<n-1;i++)xtx[i][i]+=1e-5;
-  const x=solveLinearSystem(xtx,bx), y=solveLinearSystem(xtx,by);
-  if(!x||!y){calibratedMapping=null;return false;} calibratedMapping={x,y};return true;
+  const n = 7;
+  if (calibrationPoints.length < 9 || calibrationPoints.some(sample => sample.features.length !== n)) {
+    calibratedMapping = null;
+    return false;
+  }
+  const xtx = Array.from({length:n}, () => Array(n).fill(0));
+  const bx = Array(n).fill(0), by = Array(n).fill(0);
+  for (const sample of calibrationPoints) {
+    const f = sample.features;
+    for (let i=0;i<n;i++) {
+      bx[i] += f[i] * sample.x;
+      by[i] += f[i] * sample.y;
+      for (let j=0;j<n;j++) xtx[i][j] += f[i] * f[j];
+    }
+  }
+  for (let i=0;i<n-1;i++) xtx[i][i] += 0.002;
+  const x = solveLinearSystem(xtx,bx), y = solveLinearSystem(xtx,by);
+  if (!x || !y) { calibratedMapping = null; return false; }
+  calibratedMapping = {x,y};
+  return true;
 }
 function predictCalibratedPoint(features) {
   if(!calibratedMapping||!features)return null;
@@ -567,12 +584,16 @@ async function renderFrame(scheduleNext = true) {
         }
         const left = eyeGaze(p,[468,469,470,471,472],33,133,159,145);
         const right = eyeGaze(p,[473,474,475,476,477],362,263,386,374);
+        if (!left || !right) {
+          labels.push(`Человек ${faceIndex+1}: глаза закрыты или не видны`);
+          return;
+        }
         const o1={x:left.center.x*canvas.width,y:left.center.y*canvas.height};
         const o2={x:right.center.x*canvas.width,y:right.center.y*canvas.height};
         const rawX = (left.x + right.x) / 2;
         const rawY = (left.y + right.y) / 2;
         const headPose = estimateHeadPose(p);
-        const gazeFeatures = [rawX, rawY, headPose.x, headPose.y, 1];
+        const gazeFeatures = [left.x, left.y, right.x, right.y, headPose.x, headPose.y, 1];
         latestGazeFeatures = gazeFeatures;
         if (trackIndex === 0 && Math.abs(video.currentTime - lastFeatureHistoryTime) >= 0.045) {
           gazeFeatureHistory.push({ time: video.currentTime, features: [...gazeFeatures] });
@@ -597,8 +618,8 @@ async function renderFrame(scheduleNext = true) {
         // whenever the person was already looking off-centre at video start.
         // Iris position is the primary signal; head pose adds a smaller correction.
         const target = {
-          x: rawX * 0.72 + headPose.x * 0.32,
-          y: rawY * 0.72 + headPose.y * 0.24
+          x: rawX * 0.88 + headPose.x * 0.12,
+          y: rawY * 0.90 + headPose.y * 0.10
         };
         target.x = Math.max(-0.38,Math.min(0.38,target.x));
         target.y = Math.max(-0.38,Math.min(0.38,target.y));
@@ -718,7 +739,7 @@ calibrateBtn.addEventListener("click", async () => {
 });
 clearCalibrationBtn.addEventListener("click",()=>{
   calibrationPoints=[];calibratedMapping=null;smoothedCalibratedPoint=null;calibrationMode=false;
-  calibrationHelp.textContent="Калибровка сброшена. Добавьте минимум пять контрольных точек.";
+  calibrationHelp.textContent="Калибровка сброшена. Добавьте минимум девять контрольных точек по разным частям кадра.";
   statusEl.textContent="Калибровка сброшена.";
 });
 canvas.addEventListener("click",event=>{
@@ -729,10 +750,10 @@ canvas.addEventListener("click",event=>{
   if(px<0||px>1||py<0||py>1)return;
   // A paused frame produces the same gaze features each time. Reject duplicate
   // samples so the calibration cannot silently fit several screen points to one gaze.
-  const recentFeatures = gazeFeatureHistory.filter(sample => Math.abs(video.currentTime - sample.time) <= 1.2).map(sample => sample.features);
-  const features = latestGazeFeatures.map((_, index) => {
+  const recentFeatures = gazeFeatureHistory.filter(sample => Math.abs(video.currentTime - sample.time) <= 0.3).map(sample => sample.features);
+  const features = latestGazeFeatures.map((value, index) => {
     const values = recentFeatures.map(sample => sample[index]).sort((a,b)=>a-b);
-    return values.length ? values[Math.floor(values.length / 2)] : latestGazeFeatures[index];
+    return values.length ? values[Math.floor(values.length / 2)] : value;
   });
   const duplicate=calibrationPoints.some(sample=>{
     const distance=Math.sqrt(sample.features.reduce((sum,value,i)=>sum+(value-features[i])**2,0));
@@ -750,8 +771,8 @@ canvas.addEventListener("click",event=>{
   forceRenderFrame = true;
   renderFrame(false);
   const trained=fitCalibration();
-  calibrationHelp.textContent=trained?`Калибровка обучена по ${calibrationPoints.length} точкам. Добавьте точки в разных частях кадра для улучшения.`:`Точка сохранена: ${calibrationPoints.length}/5. Осталось добавить ${Math.max(0,5-calibrationPoints.length)} точки в разных частях кадра.`;
-  statusEl.textContent=trained?`Калибровка готова по ${calibrationPoints.length} точкам.`:`Точка сохранена (${calibrationPoints.length}/5). Добавьте следующую.`;
+  calibrationHelp.textContent=trained?`Калибровка обучена по ${calibrationPoints.length} точкам. Для проверки используйте разные зоны кадра.`:`Точка сохранена: ${calibrationPoints.length}/9. Осталось добавить ${Math.max(0,9-calibrationPoints.length)} точек в разных частях кадра.`;
+  statusEl.textContent=trained?`Калибровка готова по ${calibrationPoints.length} точкам.`:`Точка сохранена (${calibrationPoints.length}/9). Добавьте следующую.`;
 });
 async function prepareVideoSource(source, label, isRemote=false) {
   // Сначала открываем и декодируем само видео. Модель анализа не должна
@@ -763,7 +784,7 @@ async function prepareVideoSource(source, label, isRemote=false) {
   rafId = null;
   calibrationPoints = []; calibratedMapping = null; smoothedCalibratedPoint = null; calibrationMode = false; latestGazeFeatures = null; gazeFeatureHistory = []; lastFeatureHistoryTime = -1;
   calibrateBtn.disabled = true; clearCalibrationBtn.disabled = true;
-  calibrationHelp.textContent = "Для нового видео выполните калибровку заново: минимум пять точек, на которые человек точно смотрит.";
+  calibrationHelp.textContent = "Для нового видео выполните калибровку заново: минимум девять точек, на которые человек точно смотрит.";
 
   if (sourceObjectUrl && sourceObjectUrl !== source) {
     URL.revokeObjectURL(sourceObjectUrl);
