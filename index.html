@@ -258,7 +258,9 @@ async function initModelOnce() {
   let lockedFace = null;
   let missedLockedFrames = 0;
   let lockedFaceLost = false;
-  const MAX_MISSED_LOCKED_FRAMES = 15;
+  // Keep searching around the last known target for up to 3 seconds.
+  // Brief detector dropouts must not permanently disable face detection.
+  const MAX_MISSED_LOCKED_FRAMES = 90;
   const boundsOf = face => {
     const xs=face.map(p=>p.x), ys=face.map(p=>p.y);
     return {cx:(Math.min(...xs)+Math.max(...xs))/2,cy:(Math.min(...ys)+Math.max(...ys))/2,
@@ -281,13 +283,16 @@ async function initModelOnce() {
         await sendFrame(analysisCanvas);
         faces=latestResults.multiFaceLandmarks||[];
         if(!faces.length){
-          const cropW=Math.min(imageWidth,Math.ceil(imageWidth*.62)),cropH=Math.min(imageHeight,Math.ceil(imageHeight*.62));
+          const cropW=Math.min(imageWidth,Math.ceil(imageWidth*.72)),cropH=Math.min(imageHeight,Math.ceil(imageHeight*.72));
           const xs=[...new Set([Math.round((imageWidth-cropW)/2),0,imageWidth-cropW])];
           const ys=[...new Set([Math.round((imageHeight-cropH)/2),0,imageHeight-cropH])];
           const positions=[];
           for(const y of ys)for(const x of xs)positions.push([x,y]);
           positions.sort((a,b)=>Math.hypot(a[0]+cropW/2-imageWidth/2,a[1]+cropH/2-imageHeight/2)-Math.hypot(b[0]+cropW/2-imageWidth/2,b[1]+cropH/2-imageHeight/2));
-          for(const [x,y] of positions.slice(0,5)){const found=await scanTile(sourceVideo,x,y,cropW,cropH);if(found.length){faces=found;break;}}
+          for(const [x,y] of positions){
+            const found=await scanTile(sourceVideo,x,y,cropW,cropH);
+            if(found.length) faces=mergeFaces(faces,found);
+          }
         }
         if(faces.length){
           // The initial target is the largest visible face, not whichever
@@ -304,8 +309,8 @@ async function initModelOnce() {
         // Keep the search window close to the selected face. Do not let it
         // grow until it includes other people in the foreground/background.
         const growth=1+Math.min(missedLockedFrames,5)*.045;
-        const cropW=Math.min(imageWidth,Math.max(imageWidth*.16,lockedFace.w*imageWidth*2.7*growth));
-        const cropH=Math.min(imageHeight,Math.max(imageHeight*.19,lockedFace.h*imageHeight*2.7*growth));
+        const cropW=Math.min(imageWidth,Math.max(imageWidth*.22,lockedFace.w*imageWidth*3.6*growth));
+        const cropH=Math.min(imageHeight,Math.max(imageHeight*.25,lockedFace.h*imageHeight*3.6*growth));
         const x=Math.max(0,Math.min(imageWidth-cropW,lockedFace.cx*imageWidth-cropW/2));
         const y=Math.max(0,Math.min(imageHeight-cropH,lockedFace.cy*imageHeight-cropH/2));
         const found=await scanTile(sourceVideo,x,y,cropW,cropH);
@@ -316,11 +321,11 @@ async function initModelOnce() {
             const distance=Math.hypot(b.cx-lockedFace.cx,b.cy-lockedFace.cy);
             const sizeRatio=(b.w*b.h)/(lockedFace.w*lockedFace.h);
             const sizePenalty=Math.abs(Math.log(Math.max(.01,sizeRatio)));
-            return {face,b,distance,sizeRatio,score:distance+sizePenalty*.035};
+            return {face,b,distance,sizeRatio,score:distance+sizePenalty*.025};
           }).sort((a,b)=>a.score-b.score);
           const match=ranked.find(item=>
-            item.distance<=Math.max(.055,Math.hypot(lockedFace.w,lockedFace.h)*.72) &&
-            item.sizeRatio>=.48 && item.sizeRatio<=2.05
+            item.distance<=Math.max(.11,Math.hypot(lockedFace.w,lockedFace.h)*1.15) &&
+            item.sizeRatio>=.30 && item.sizeRatio<=3.5
           );
           if(match){
             const candidate=match.b;
