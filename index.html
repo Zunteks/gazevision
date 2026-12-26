@@ -30,7 +30,12 @@
     [hidden]{display:none!important}
     .names{width:100%;display:flex;flex-wrap:wrap;gap:8px}
     .names>*{min-width:0;flex:1 1 98px;background:#061113;border:1px solid #305054;border-radius:8px;color:white;padding:10px;font-size:15px}
-    #personA{color:#ffdb42}#personB{color:#44f5ee}
+    .target-tools{width:100%;display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+    .target-tools label{display:flex;align-items:center;gap:8px;font-size:13px;color:#c0cfde}
+    #targetSize{accent-color:var(--accent);width:110px}
+    #targetText{color:#86e7d8}
+    #placeTarget{background:#123a3b;color:#9ffff4;border:1px solid #337572}
+    #placeTarget[aria-pressed=true]{color:#102d32;background:#76f6ea}
     #duoTools{padding:14px 14px 1px;border-radius:12px;background:#0b1524;border:1px solid #285054;margin-bottom:12px}
     #duoTools .hint{line-height:1.45;font-size:13px;color:#c0cfde}
     #duo{color:#7df3e3;border-color:#427b77}
@@ -92,9 +97,16 @@
           <input id="personA" maxlength="16" placeholder="Имя 01" aria-label="Имя первого человека">
           <input id="personB" maxlength="16" placeholder="Имя 02" aria-label="Имя второго человека">
           <select id="fitMode" aria-label="Размер кадра"><option value="contain">Весь кадр</option><option value="cover">Заполнить окно</option></select>
+          <select id="colorMode" aria-label="Цвет лазеров"><option value="reference">Цвет как в ролике</option><option value="fixed">Цвет по человеку</option></select>
         </div>
         <div class="hint" id="duoHint"></div>
-        <div class="hint">Оценка по глазам или по голове. Кольца означают взгляд примерно прямо. LOCKS — число захватов лица, KEYS — ручных отметок. При перекрытии лиц возможны ошибки.</div>
+        <div class="target-tools">
+          <button id="placeTarget" type="button">Указать цель</button>
+          <button id="removeTarget" class="secondary" type="button" hidden>Сбросить цель</button>
+          <label>Радиус цели <input id="targetSize" type="range" min="8" max="70" value="25"></label>
+        </div>
+        <div class="hint" id="targetText"></div>
+        <div class="hint">LOCKS считает входы луча в отмеченную зону. Направление приблизительное. Счётчик FRAME идёт с частотой 25 кадров/с.</div>
       </div>
     </div>
     <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
@@ -611,10 +623,11 @@ let mainH=0;
 const correctBtn=document.getElementById("correct"),undoBtn=document.getElementById("undo");
 let keys=[],editing=null;
 function manualHint(){
-  const hints=["Коснитесь точки между глазами первого человека.","Укажите, куда направить золотой луч.","Коснитесь точки между глазами второго человека.","Укажите, куда направить бирюзовый луч."];
+  const hints=["Коснитесь точки между глазами первого человека.","Укажите точку взгляда первого человека.","Коснитесь точки между глазами второго человека.","Укажите точку взгляда второго человека."];
   duoHint.textContent=editing?hints[editing.length]:keys.length?"Ручных отметок — "+keys.length+". Перемотайте и задайте следующую. Между отметками лучи движутся плавно. За их пределами правка действует 0,25 с.":"Можно рассчитать взгляд или задать лучи вручную.";
 }
 function syncEdit(){
+  invalidate();
   timeline.disabled=!!editing||marking;
   correctBtn.textContent=editing?"Отменить разметку":"Задать лучи вручную";
   markButton.disabled=!!editing;
@@ -650,9 +663,10 @@ function corrected(t){
   const f=(t-a.time)/(b.time-a.time||1);
   const pts=a.points.map((v,i)=>({x:v.x+(b.points[i].x-v.x)*f,y:v.y+(b.points[i].y-v.y)*f}));
   return [0,2].map(i=>{
-    const o=pts[i],target=pts[i+1],h=Math.min(.30,.19*canvas.width/mainH);
+    const o=pts[i],target=pts[i+1],h=Math.min(.35,.162*canvas.width/mainH);
+    const spread=h*mainH*.165;
     return {manual:true,b:{x:o.x,y:o.y+.08*h,w:h*mainH/canvas.width*.8,h},
-      eyes:[{x:o.x*canvas.width,y:o.y*mainH}],n:0,dx:(target.x-o.x)*canvas.width,dy:(target.y-o.y)*mainH};
+      eyes:[-1,1].map(side=>({x:clamp(o.x*canvas.width+side*spread,0,canvas.width),y:o.y*mainH})),n:0,dx:(target.x-o.x)*canvas.width,dy:(target.y-o.y)*mainH};
   });
 }
 const colors=["#ffdb42","#44f5ee"];
@@ -669,19 +683,21 @@ function sizeStage(){
   canvas.height=mainH;
 }
 function duoControls(){
+  syncTarget();
   duoButton.textContent=duo?"Один человек":"Два человека";
   duoTools.hidden=!duo;
   for(const el of [calibrateBtn,clearCalibrationBtn,selectBtn,calibrationHelp,document.getElementById("soloNote")])el.hidden=duo;
   if(duo){
-    playBtn.disabled=exportBtn.disabled=!!editing||(!samples.length&&!keys.length);
-    correctBtn.disabled=marking||preparing;undoBtn.disabled=preparing;
+    playBtn.disabled=exportBtn.disabled=preparing||placing||!!editing||(!samples.length&&!keys.length);
+    correctBtn.disabled=marking||preparing||placing;markButton.disabled=!!editing||preparing||placing;undoBtn.disabled=preparing||placing;
     if(marking){undoBtn.hidden=true;playBtn.disabled=exportBtn.disabled=true;}
-    scanButton.disabled=marking||!!editing;
+    scanButton.disabled=placing||marking||!!editing;
     markButton.textContent=marking?"Отменить выбор":"Указать двух людей";
     scanButton.textContent=preparing?"Остановить":samples.length?"Пересчитать":"Рассчитать взгляд";
   }else if(video.readyState>=2)playBtn.disabled=exportBtn.disabled=false;
 }
 function clearDuo(){
+  placing=false;targetKeys=[];invalidate();
   for(const field of names)field.value="";
   editing=null;keys=[];correctBtn.textContent="Задать лучи вручную";markButton.disabled=false;
   samples=[];marks=[];marking=false;firstTime=0;
@@ -689,18 +705,18 @@ function clearDuo(){
 }
 duoButton.onclick=()=>{
   if(preparing||exporting)return;
-  pauseSource();resetPass();duo=!duo;
+  pauseSource();placing=false;resetPass();duo=!duo;invalidate();
   if(marking){marking=false;marks=[];firstTime=0;timeline.disabled=false;manualHint();}
   if(editing){editing=null;syncEdit();}
   downloadResultBtn.style.display="none";
   if(!duo){faceEl.textContent="Ожидание анализа";gazeEl.textContent="—";}
   else framesEl.textContent=String(samples.length);
   sizeStage();duoControls();paint();
-  statusEl.textContent=duo?"Золотой и бирюзовый лучи показывают примерное направление взгляда.":"Включён режим одного человека.";
+  statusEl.textContent=duo?"При попадании меняются индикаторы. Луч сохраняет предыдущий цвет.":"Включён режим одного человека.";
   progressBar.style.width="0%";progressText.textContent=duo?"Подготовка двух ракурсов":"Режим одного человека";
 };
 markButton.onclick=()=>{
-  pauseSource();samples=[];marks=[];firstTime=0;marking=!marking;
+  pauseSource();invalidate();samples=[];marks=[];firstTime=0;marking=!marking;
   framesEl.textContent="0";downloadResultBtn.style.display="none";
   if(marking){
     firstTime=video.currentTime;
@@ -785,7 +801,7 @@ function sampleAt(t){
     if(!u||!v||v.n!==u.n||u.eyes.length!==v.eyes.length)return f<.5?v:u;
     const rect={};
     for(const key of ["x","y","w","h"])rect[key]=lerp(v.b[key],u.b[key]);
-    return {b:rect,tracks:v.tracks,n:v.n,dx:lerp(v.dx,u.dx),dy:lerp(v.dy,u.dy),eyes:v.eyes.map((o,j)=>({x:lerp(o.x,u.eyes[j].x),y:lerp(o.y,u.eyes[j].y)}))};
+    return {b:rect,n:v.n,dx:lerp(v.dx,u.dx),dy:lerp(v.dy,u.dy),eyes:v.eyes.map((o,j)=>({x:lerp(o.x,u.eyes[j].x),y:lerp(o.y,u.eyes[j].y)}))};
   });
 }
 function seekSample(t){
@@ -807,9 +823,10 @@ scanButton.onclick=async()=>{
   }
   downloadResultBtn.style.display="none";
   pauseSource();trackingEpoch++;preparing=true;stopScan=false;samples=[];
-  const controls=[duoButton,markButton,correctBtn,undoBtn,playBtn,pauseBtn,exportBtn,timeline,speed,fileInput,chooseVideoBtn,loadUrlBtn];
+  invalidate();
+  const controls=[...targetControls,fitMode,duoButton,markButton,correctBtn,undoBtn,playBtn,pauseBtn,exportBtn,timeline,speed,fileInput,chooseVideoBtn,loadUrlBtn];
   controls.forEach(el=>el.disabled=true);duoControls();
-  const tracks=[null,null],locks=[0,0];
+  const tracks=[null,null];
   let seen=[0,0];
   try{
     const test=document.createElement("canvas");
@@ -832,9 +849,8 @@ scanButton.onclick=async()=>{
       const assigned=assignFaces(faces,tracks,marks);
       const row=assigned.map((item,k)=>{
         const previous=samples.at(-1)?.[k];
-        if(item){tracks[k]=item.b;seen[k]++;if(!previous)locks[k]++;}
+        if(item){tracks[k]=item.b;seen[k]++;}
         const subject=readSubject(item,previous);
-        if(subject)subject.tracks=locks[k];
         return subject;
       });
       row.time=t;samples.push(row);
@@ -862,7 +878,7 @@ scanButton.onclick=async()=>{
   }catch(e){samples=[];statusEl.textContent="Расчёт прерван. "+e.message;}
   finally{
     video.pause();video.playbackRate=Number(speed.value)||1;
-    preparing=false;controls.forEach(el=>el.disabled=false);duoControls();
+    preparing=false;invalidate();controls.forEach(el=>el.disabled=false);duoControls();
     timeline.value=video.currentTime;clock.textContent=video.currentTime.toFixed(2)+" с";paint();
   }
 };
@@ -873,12 +889,122 @@ function scene(){
   const w=480*scale,h=mainH*scale;
   return {x:(480-w)/2,y:319-h/2,w,h};
 }
-for(const field of [...names,fitMode])field.oninput=()=>{if(duo&&video.paused)paint();};
+// The reference uses a 25 Hz edit timeline. Trigger from the timeline, never
+// from paint calls, so dropping or replaying frames cannot increment LOCKS.
+const FPS=25;
+const targetBtn=document.getElementById("placeTarget"), removeTarget=document.getElementById("removeTarget"),
+      targetSize=document.getElementById("targetSize"), colorMode=document.getElementById("colorMode"),
+      targetText=document.getElementById("targetText");
+const targetControls=[targetBtn,removeTarget,targetSize,colorMode];
+let placing=false,targetKeys=[],events=[];
+function invalidate(){
+  events=[];
+  downloadResultBtn.style.display="none";
+}
+function syncTarget(){
+  const blocked=preparing||exporting||marking||!!editing;
+  targetBtn.disabled=blocked;targetBtn.setAttribute?.("aria-pressed",String(placing));
+  targetBtn.textContent=placing?"Отменить выбор":targetKeys.length?"Переместить цель":"Указать цель";
+  removeTarget.hidden=!targetKeys.length;
+  removeTarget.disabled=targetSize.disabled=blocked||placing;
+  colorMode.disabled=exporting||preparing;
+  targetText.textContent=placing?"Коснитесь центра объекта в основном кадре.":targetKeys.length?
+    "Положений цели: "+targetKeys.length+". Для движущегося объекта перемотайте видео и укажите следующую позицию. Пунктир виден только на паузе.":
+    "Отметьте объект для подсчёта попаданий. Без цели счётчики LOCKS остаются на нуле.";
+}
+targetBtn.onclick=()=>{
+  pauseSource();placing=!placing;duoControls();paint();
+};
+function setTarget(x,y){
+  if(video.seeking)return;
+  const time=video.currentTime;
+  targetKeys=targetKeys.filter(q=>Math.abs(q.time-time)>.02);
+  targetKeys.push({x,y,time});targetKeys.sort((a,b)=>a.time-b.time);
+  placing=false;invalidate();duoControls();paint();
+}
+removeTarget.onclick=()=>{
+  targetKeys=[];placing=false;invalidate();duoControls();paint();
+};
+for(const el of [targetSize,fitMode,colorMode,...names]){
+  el.oninput=()=>{
+    if(!duo)return;
+    if(el===targetSize)pauseSource();
+    if(el===targetSize||el===fitMode)invalidate();
+    else downloadResultBtn.style.display="none";
+    if(video.paused)paint();
+  };
+}
+function targetAt(t,r){
+  if(!targetKeys.length)return null;
+  let lo=0,hi=targetKeys.length;
+  while(lo+1<hi){
+    const mid=(lo+hi)>>1;
+    if(targetKeys[mid].time<=t)lo=mid;else hi=mid;
+  }
+  const a=targetKeys[lo],b=targetKeys[lo+1]||a;
+  const f=clamp((t-a.time)/(b.time-a.time||1),0,1);
+  const x=r.x+r.w*(a.x+(b.x-a.x)*f),y=r.y+r.h*(a.y+(b.y-a.y)*f);
+  if(x<0||x>480||y<107||y>531)return null;
+  return {x,y,radius:Number(targetSize.value)||25};
+}
+function project(v,r,target){
+  if(!v?.eyes.length)return null;
+  const eyes=v.eyes.map(o=>({x:r.x+r.w*o.x/480,y:r.y+r.h*o.y/mainH}));
+  const x=eyes.reduce((s,o)=>s+o.x,0)/eyes.length, y=eyes.reduce((s,o)=>s+o.y,0)/eyes.length;
+  if(x<0||x>480||y<107||y>531)return null;
+  const mag=Math.hypot(v.dx,v.dy);
+  if(mag<.075)return {eyes,x,y,center:true,away:true,hit:false};
+  const dx=v.dx/mag,dy=v.dy/mag;
+  const edge=(p,d,a,b)=>d>0?(b-p)/d:d<0?(a-p)/d:Infinity;
+  let length=Math.max(0,Math.min(v.manual?mag*r.w/480:305,
+    edge(x,dx,Math.max(0,r.x)+5,Math.min(480,r.x+r.w)-5),
+    edge(y,dy,Math.max(107,r.y)+5,Math.min(531,r.y+r.h)-5)));
+  let hit=false,away=Math.abs(dy)>.66;
+  if(target){
+    const a=target.x-x,b=target.y-y,along=a*dx+b*dy;
+    const d=clamp(along,0,length);
+    hit=along>0 && Math.hypot(a-dx*d,b-dy*d)<=target.radius;
+    away=along<Math.hypot(a,b)*.72;
+    if(hit)length=d;
+  }
+  return {eyes,x,y,tx:x+dx*length,ty:y+dy*length,hit,away};
+}
+function classify(t,view){
+  const row=sampleAt(t),target=targetAt(t,view);
+  return {row,target,rays:row.map(v=>project(v,view,target))};
+}
+function advanceEvents(index,view,data){
+  const prev=events.at(-1);
+  events.push(data.rays.map((ray,k)=>{
+    const last=prev?.[k],hit=!!ray?.hit;
+    const start=hit&&!last?.hit;
+    // Keep the incoming colour through the whole contact, including double locks.
+    const tone=(!ray||hit)?last?.tone??0:Number(ray.away);
+    return {tone,hit,count:(last?.count||0)+Number(start),
+      since:start?index:(last?.since??0)};
+  }));
+}
+function stateAt(t,view){
+  const total=Number.isFinite(video.duration)?Math.max(1,Math.round(video.duration*FPS)):1;
+  const frame=clamp(Math.floor(t*FPS+.0001),0,total-1);
+  const time=frame/FPS;
+  const empty=editing||marking||placing;
+  const data=empty?{row:[null,null],rays:[null,null],target:targetAt(t,view)}:classify(time,view);
+  let flags=data.rays.map(ray=>({hit:false,count:0,tone:Number(!!ray?.away),since:0}));
+  if(!empty && !preparing && targetKeys.length && (keys.length||samples.length)){
+    while(events.length<=frame){
+      const index=events.length;
+      advanceEvents(index,view,index===frame?data:classify(index/FPS,view));
+    }
+    flags=events[frame];
+  }
+  return {...data,flags,frame,time,total};
+}
 function paintDuo(t=video.currentTime){
-  const row=editing?[null,null]:sampleAt(t),view=scene();
+  const view=scene(),{row,rays,target,flags,frame,time,total}=stateAt(t,view);
   const sw=video.videoWidth,sh=video.videoHeight;
-  const X=x=>view.x+x*view.w,Y=y=>view.y+y*view.h;
-  const white="#eff6f6",grey="#91a2a3",aqua=colors[1];
+  const white="#f2f7f8",grey="#91a2a3",aqua="#48ede5",gold="#ffdd3d",red="#ff3154";
+  const hits=flags.filter(f=>f.hit).length, accent=hits?red:aqua;
   function label(s,x,y,c,size,align="left",bold=false,max=440){
     ctx.font=(bold?"700 ":"")+size+"px "+(bold?"Arial, sans-serif":"monospace");
     ctx.fillStyle=c;ctx.textAlign=align;ctx.fillText(s,x,y,max);
@@ -899,71 +1025,85 @@ function paintDuo(t=video.currentTime){
     }
     ctx.stroke();
   }
-  const time=s=>String(Math.floor(s/60)).padStart(2,"0")+":"+(s%60).toFixed(2).padStart(5,"0");
+  const pad=(n,length=2)=>String(n).padStart(length,"0");
   ctx.save();ctx.fillStyle="#050f11";ctx.fillRect(0,0,480,852);
+  ctx.lineCap="round";
   label("GAZE TRACKER",20,33,grey,14);
-  label("GAZEVISION",459,33,grey,14,"right");
-  ring(36,66,14,aqua,2.5);
-  label(preparing?"SCANNING":editing||marking?"SELECT":row.some(v=>v?.manual)?"MANUAL":"SCANNING",64,73,aqua,22,"left",true);
-  label(time(t),459,73,white,22,"right");
+  label("PARODY EDIT",459,33,grey,14,"right");
+  ring(36,66,14,accent,2.5);
+  label(hits===2?"DOUBLE LOCK":hits?"TARGET LOCKED":"SCANNING",64,72,accent,22,"left",true);
+  label(pad(Math.floor(time/60))+":"+(time%60).toFixed(2).padStart(5,"0"),458,73,white,22,"right");
   ctx.save();ctx.beginPath();ctx.rect(0,107,480,424);ctx.clip();
   ctx.drawImage(video,view.x,view.y,view.w,view.h);
-  if(editing||(!samples.length&&!keys.length)) (editing||marks).forEach((p,k)=>ring(X(p.x),Y(p.y),9,colors[editing?Math.floor(k/2):k],2));
-  row.forEach((v,k)=>{
-    if(!v?.eyes.length)return;
-    const c=colors[k],mag=Math.hypot(v.dx,v.dy);
-    const ox=v.eyes.reduce((s,o)=>s+X(o.x/480),0)/v.eyes.length;
-    const oy=v.eyes.reduce((s,o)=>s+Y(o.y/mainH),0)/v.eyes.length;
-    if(mag<.075){ring(ox,oy,8,c);return;}
-    const dx=v.dx/mag,dy=v.dy/mag;
-    const edge=(x,d,low,high)=>d>0?(high-x)/d:d<0?(low-x)/d:Infinity;
-    const length=Math.max(0,Math.min(v.manual?mag*view.w/480:305,
-      edge(ox,dx,Math.max(0,view.x)+6,Math.min(480,view.x+view.w)-6),
-      edge(oy,dy,Math.max(107,view.y)+6,Math.min(531,view.y+view.h)-6)));
-    const tx=ox+dx*length,ty=oy+dy*length;
-    ctx.lineCap="round";
+  if(editing||marking||(!samples.length&&!keys.length)) (editing||marks).forEach((p,k)=>
+    ring(view.x+p.x*view.w,view.y+p.y*view.h,9,colors[editing?Math.floor(k/2):k],2));
+  if(target && !exporting && !preparing && video.paused && !hits){
+    ctx.save();ctx.strokeStyle="#ffffffcf";ctx.lineWidth=1.5;ctx.setLineDash([5,4]);
+    ctx.beginPath();ctx.arc(target.x,target.y,target.radius,0,Math.PI*2);ctx.stroke();ctx.restore();
+  }
+  rays.forEach((ray,k)=>{
+    if(!ray)return;
+    const c=colors[colorMode.value==="fixed"?k:flags[k].tone];
+    if(ray.center){ring(ray.x,ray.y,8,c);return;}
+    const {tx,ty,eyes}=ray;
     ctx.beginPath();
-    for(const o of v.eyes){
-      const x=X(o.x/480),y=Y(o.y/mainH);
+    for(const {x,y} of eyes){
       ctx.moveTo(x,y);ctx.lineTo(tx,ty);
-      const glow=ctx.createRadialGradient(x,y,0,x,y,17);
-      glow.addColorStop(0,"#fff");glow.addColorStop(.28,c+"de");glow.addColorStop(1,c+"00");
-      ctx.fillStyle=glow;ctx.fillRect(x-17,y-17,34,34);
+      const glow=ctx.createRadialGradient(x,y,0,x,y,15);
+      glow.addColorStop(0,"#fff");glow.addColorStop(.26,c+"c8");glow.addColorStop(1,c+"00");
+      ctx.fillStyle=glow;ctx.fillRect(x-15,y-15,30,30);
     }
-    for(const [w,col] of [[13,c+"18"],[8,c+"39"],[4,c+"ca"],[1.45,"#fffdea"]]){
+    for(const [w,col] of [[14,c+"12"],[9,c+"28"],[5,c+"85"],[2.7,c+"c9"],[1.2,"#fffff0df"]]){
       ctx.lineWidth=w;ctx.strokeStyle=col;ctx.stroke();
     }
-    ring(tx,ty,7,c,1.3);
+    if(!flags[k].hit)ring(tx,ty,7,c,1.3);
   });
   const fade=ctx.createLinearGradient(0,107,0,531);
-  fade.addColorStop(0,"#050f11c0");fade.addColorStop(.08,"#050f1100");
-  fade.addColorStop(.9,"#050f1100");fade.addColorStop(1,"#050f11d9");
-  ctx.fillStyle=fade;ctx.fillRect(0,107,480,424);ctx.restore();
+  fade.addColorStop(0,"#050f11f0");fade.addColorStop(.08,"#050f1100");
+  fade.addColorStop(.9,"#050f1100");fade.addColorStop(1,"#050f11ef");
+  ctx.fillStyle=fade;ctx.fillRect(0,107,480,424);
+  for(let k=0;k<2;k++){
+    if(!flags[k].hit||!rays[k])continue;
+    const {tx,ty}=rays[k],r=20+3*Math.sin((frame-flags[k].since)*.46);
+    ring(tx,ty,11.5,red,2.2);corners(tx-r,ty-r,2*r,2*r,red,6,2.8);
+  }
+  ctx.restore();
   corners(20,113,441,411,"#ccd9dac0",14,1.6);
-  if(exporting&&row.some(v=>v?.eyes.length))overlayFrames++;
+  if(exporting&&rays.some(Boolean))overlayFrames++;
   const labels=[];
   row.forEach((v,k)=>{
-    const x=20+k*225,y=592,w=216,h=161,c=colors[k];
-    const state=!v?"SEARCHING":v.manual?"MANUAL":!v.eyes.length?"EYES HIDDEN":!v.n?"HEAD POSE":Math.hypot(v.dx,v.dy)<.075?"CENTER":"TRACKING";
-    labels.push(!v?"Поиск":v.manual?"Вручную":!v.eyes.length?"Глаза скрыты":!v.n?"По голове":v.n===1?"Один глаз":"Оба глаза");
-    label((names[k].value||("FACE 0"+(k+1))).trim().toUpperCase(),x,569,white,18,"left",true,133);
-    const count=v?.manual?keys.filter(q=>q.time<=t+.001).length:(v?.tracks||0);
-    label((v?.manual?"KEYS ":"LOCKS ")+String(count).padStart(2,"0"),x+w-2,569,c,13,"right");
+    const {hit,count,since}=flags[k],ray=rays[k],away=!!ray?.away;
+    const x=20+k*225,y=592,w=216,h=161,c=hit?red:away?aqua:gold;
+    const state=hit?"TARGET LOCKED":!ray?"SEARCHING":away?"LOOKING AWAY":"TRACKING";
+    labels.push(!v?"Поиск":!ray?"Глаза скрыты":v.manual?"Вручную":!v.n?"По голове":v.n===1?"Один глаз":"Оба глаза");
+    label((names[k].value?.trim()||("FACE 0"+(k+1))).toUpperCase(),x+1,569,white,19,"left",true,138);
+    label("LOCKS "+pad(count),x+w-3,569,c,13,"right",false,72);
     ctx.fillStyle="#102426";ctx.fillRect(x,y,w,h);
     if(v){
-      const b=v.b,ch=Math.min(sh,sw*h/w,Math.max(b.h*sh*1.05,b.w*sw*h/w*1.11)),cw=ch*w/h;
+      const b=v.b,ch=Math.min(sh,sw*h/w,Math.max(b.h*sh*1.02,b.w*sw*h/w*1.13)),cw=ch*w/h;
       const sx=clamp(b.x*sw-cw/2,0,sw-cw),sy=clamp(b.y*sh-ch/2,0,sh-ch);
+      ctx.save();ctx.beginPath();ctx.rect(x,y,w,h);ctx.clip();
       ctx.drawImage(video,sx,sy,cw,ch,x,y,w,h);
-      const mx=v.eyes.length?v.eyes.reduce((s,o)=>s+o.x/480,0)/v.eyes.length:b.x;
-      const my=v.eyes.length?v.eyes.reduce((s,o)=>s+o.y/mainH,0)/v.eyes.length:b.y;
-      corners(x+clamp((mx*sw-sx)*w/cw,69,147)-63,y+clamp((my*sh-sy)*h/ch,34,127)-27,126,54,c,9,1.8);
+      if(hit){
+        ctx.fillStyle="#ff315424";ctx.fillRect(x,y,w,h);
+        ctx.strokeStyle=red;ctx.lineWidth=1.8;
+        ctx.beginPath();ctx.arc(x+108,661,39+((frame-since)%15)*3.1,0,Math.PI*2);ctx.stroke();
+      }
+      const sweep=(frame+25*k)%50;
+      if(sweep<10){ctx.fillStyle=c+"ce";ctx.fillRect(x,y+16*sweep,w,2);}
+      const rw=hit?84:126,rh=hit?34:54;
+      corners(x+108-rw/2,661-rh/2,rw,rh,c,8,1.8);
+      ctx.restore();
     }else label("—",x+108,y+89,grey,24,"center");
-    corners(x,y,w,h,c,17,3);label(state,x+8,777,c,15,"left",true);ring(x+w-16,772,8,c,1.4);
+    corners(x,y,w,h,c,17,3);
+    if(hit){ctx.fillStyle="#ff314a";ctx.fillRect(x,757,w,32);}
+    label(state,x+8,777,hit?white:c,15,"left",true);
+    ring(x+w-16,772,8.5,hit?white:c,1.3);
   });
-  ctx.fillStyle="#29393a";ctx.fillRect(20,805,441,3);
-  ctx.fillStyle=aqua;ctx.fillRect(20,805,441*(t/video.duration||0),3);
-  label(row.some(v=>v?.manual)?"SIMULATED GAZE":"ESTIMATED GAZE",20,832,grey,13);
-  label("TIME "+time(t)+" / "+time(video.duration||0),460,832,grey,13,"right");
+  ctx.fillStyle="#29393a";ctx.fillRect(20,805.5,441,3);
+  ctx.fillStyle=accent;ctx.fillRect(20,805.5,441*(frame+1)/total,3);
+  label("SIMULATED GAZE",20,832,grey,13);
+  label("FRAME "+pad(frame+1,3)+" / "+pad(total,3),458,832,grey,13,"right");
   ctx.restore();
   const detected=row.filter(Boolean).length+" из 2",info=labels.join(" / ");
   if(faceEl.textContent!==detected)faceEl.textContent=detected;
@@ -1125,7 +1265,7 @@ clearCalibrationBtn.onclick=()=>{
   paint();
 };
 canvas.addEventListener("click",async event=>{
-  if(exporting || preparing || (!editing && !marking && !selecting && !calibrationMode))return;
+  if(exporting || preparing || (!placing && !editing && !marking && !selecting && !calibrationMode))return;
   const rect=canvas.getBoundingClientRect(),scale=Math.min(rect.width/canvas.width,rect.height/canvas.height);
   const drawnW=canvas.width*scale,drawnH=canvas.height*scale,offsetX=(rect.width-drawnW)/2,offsetY=(rect.height-drawnH)/2;
   const px=(event.clientX-rect.left-offsetX)/drawnW,py=(event.clientY-rect.top-offsetY)/drawnH;
@@ -1133,6 +1273,7 @@ canvas.addEventListener("click",async event=>{
   if(duo){
     const r=scene(),x=(px*480-r.x)/r.w,y=(py*852-r.y)/r.h;
     if(x<0||x>1||y<0||y>1||py*852<107||py*852>531)return;
+    if(placing)return setTarget(x,y);
     return editing?addKeyPoint(x,y):markPerson(x,y);
   }
   if(selecting){
@@ -1401,7 +1542,7 @@ exportBtn.addEventListener("click", async () => {
 
   const busy=value=>{
     exporting=value;
-    for(const el of [...names,fitMode,duoButton,markButton,scanButton,correctBtn,undoBtn,playBtn,pauseBtn,exportBtn,calibrateBtn,clearCalibrationBtn,selectBtn,timeline,speed,chooseVideoBtn,loadUrlBtn,fileInput])el.disabled=value;
+    for(const el of [...names,...targetControls,fitMode,duoButton,markButton,scanButton,correctBtn,undoBtn,playBtn,pauseBtn,exportBtn,calibrateBtn,clearCalibrationBtn,selectBtn,timeline,speed,chooseVideoBtn,loadUrlBtn,fileInput])el.disabled=value;
     if(!value){video.playbackRate=Number(speed.value);if(duo)duoControls();}
   };
   busy(true);
@@ -1430,7 +1571,7 @@ exportBtn.addEventListener("click", async () => {
   canvas.style.display = "block";
   downloadResultBtn.style.display = "none";
   let stream;
-  try { stream=canvas.captureStream(30); }
+  try { stream=canvas.captureStream(duo?25:30); }
   catch(e){busy(false);statusEl.textContent=e.message;return;}
   const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp8") ? "video/webm;codecs=vp8" : "video/webm";
 
