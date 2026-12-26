@@ -155,7 +155,7 @@ const calibrationHelp = document.getElementById("calibrationHelp");
 let landmarker = null;
 let modelInitPromise = null;
 let faceMeshSendQueue = Promise.resolve();
-let frameCount = 0, overlayFrames=0;
+let frameCount = 0, overlayFrames=0, renderedFrames=0;
 let rafId = null;
 let lastVideoTime = -1;
 let forceRenderFrame = false;
@@ -971,6 +971,7 @@ function paintDuo(t=video.currentTime){
 }
 function paint(time=video.currentTime){
   if(video.readyState<2)return;
+  if(exporting)renderedFrames++;
   if(duo)return paintDuo(time);
   ctx.drawImage(video,0,0,canvas.width,canvas.height);
   if(!overlay||calibrationMode||selecting)return;
@@ -1058,7 +1059,7 @@ async function renderFrame(scheduleNext=true,time=video.currentTime){
   if (exporting && Number.isFinite(video.duration) && video.duration > 0) {
     const pct = Math.min(100, Math.round(video.currentTime / video.duration * 100));
     progressBar.style.width = pct + "%";
-    progressText.textContent = `Обработано ${pct}% · ${video.currentTime.toFixed(1)} из ${video.duration.toFixed(1)} сек. · измерений: ${frameCount}`;
+    progressText.textContent = `Обработано ${pct}% · ${video.currentTime.toFixed(1)} из ${video.duration.toFixed(1)} сек. · отрисовано кадров: ${renderedFrames}`;
   }
   if (scheduleNext && !video.paused && !video.ended) nextFrame(t=>renderFrame(true,t));
 }
@@ -1419,6 +1420,7 @@ exportBtn.addEventListener("click", async () => {
     }
   }
   exporting = true;
+  renderedFrames=0;
   exportBtn.disabled = true;
   recordedChunks = [];
   statusEl.textContent = "Полная обработка: анализируем видео от начала до конца. Не закрывайте страницу.";
@@ -1463,8 +1465,9 @@ exportBtn.addEventListener("click", async () => {
       downloadResultBtn.style.display = "inline-flex";
       busy(false);
       exportBtn.disabled = false;
+      timeline.value=video.duration;clock.textContent=video.duration.toFixed(2)+" с";
       progressBar.style.width = "100%";
-      progressText.textContent = `Готово · обработано кадров: ${frameCount}`;
+      progressText.textContent = `Готово · отрисовано кадров: ${renderedFrames}`;
       statusEl.textContent = overlayFrames ? "Обработка завершена. Проверьте результат перед скачиванием." : "Внимание! В видео нет отметок взгляда. Проверьте выбор лица и видимость глаз.";
     };
 
