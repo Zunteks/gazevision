@@ -144,6 +144,8 @@ let faceTracks = [null, null];
 let calibrationMode = false;
 let calibrationPoints = [];
 let latestGazeFeatures = null;
+let gazeFeatureHistory = [];
+let lastFeatureHistoryTime = -1;
 let calibratedMapping = null;
 let smoothedCalibratedPoint = null;
 let smoothedEyeOrigins = [null, null];
@@ -572,6 +574,11 @@ async function renderFrame(scheduleNext = true) {
         const headPose = estimateHeadPose(p);
         const gazeFeatures = [rawX, rawY, headPose.x, headPose.y, 1];
         latestGazeFeatures = gazeFeatures;
+        if (trackIndex === 0 && Math.abs(video.currentTime - lastFeatureHistoryTime) >= 0.045) {
+          gazeFeatureHistory.push({ time: video.currentTime, features: [...gazeFeatures] });
+          lastFeatureHistoryTime = video.currentTime;
+          gazeFeatureHistory = gazeFeatureHistory.filter(sample => video.currentTime - sample.time <= 1.2);
+        }
         if (!gazeBaselines[trackIndex]) {
           calibrationSamples[trackIndex].push({x:rawX, y:rawY, hx:headPose.x, hy:headPose.y});
           const elapsed = Math.max(0, video.currentTime - calibrationStartTime);
@@ -722,7 +729,11 @@ canvas.addEventListener("click",event=>{
   if(px<0||px>1||py<0||py>1)return;
   // A paused frame produces the same gaze features each time. Reject duplicate
   // samples so the calibration cannot silently fit several screen points to one gaze.
-  const features=[...latestGazeFeatures];
+  const recentFeatures = gazeFeatureHistory.filter(sample => Math.abs(video.currentTime - sample.time) <= 1.2).map(sample => sample.features);
+  const features = latestGazeFeatures.map((_, index) => {
+    const values = recentFeatures.map(sample => sample[index]).sort((a,b)=>a-b);
+    return values.length ? values[Math.floor(values.length / 2)] : latestGazeFeatures[index];
+  });
   const duplicate=calibrationPoints.some(sample=>{
     const distance=Math.sqrt(sample.features.reduce((sum,value,i)=>sum+(value-features[i])**2,0));
     return distance<0.025;
@@ -750,7 +761,7 @@ async function prepareVideoSource(source, label, isRemote=false) {
   landmarker?.resetTracking?.();
   cancelAnimationFrame(rafId);
   rafId = null;
-  calibrationPoints = []; calibratedMapping = null; smoothedCalibratedPoint = null; calibrationMode = false; latestGazeFeatures = null;
+  calibrationPoints = []; calibratedMapping = null; smoothedCalibratedPoint = null; calibrationMode = false; latestGazeFeatures = null; gazeFeatureHistory = []; lastFeatureHistoryTime = -1;
   calibrateBtn.disabled = true; clearCalibrationBtn.disabled = true;
   calibrationHelp.textContent = "Для нового видео выполните калибровку заново: минимум пять точек, на которые человек точно смотрит.";
 
