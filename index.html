@@ -65,6 +65,15 @@
       <button id="export" class="secondary" disabled>Обработать видео целиком</button>
       <button id="calibrate" class="secondary" disabled>＋ Добавить точку калибровки</button>
       <button id="clearCalibration" class="secondary" disabled>Сбросить калибровку</button>
+
+      <button id="selectFace" class="secondary" disabled>Выбрать лицо</button>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
+      <input id="timeline" type="range" min="0" max="1" step=".01" value="0" disabled aria-label="Перемотка" style="min-width:0;flex:1;accent-color:var(--accent)">
+      <output id="clock">0.00 с</output>
+      <select id="speed" aria-label="Скорость" style="padding:8px;border-radius:8px">
+        <option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1" selected>1×</option>
+      </select>
     </div>
     <div class="stage">
       <div id="placeholder" class="placeholder">Загрузите видео, на котором хорошо видно лицо одного человека.<br>Лучший результат — при хорошем освещении, без сильных поворотов и перекрытий лица.</div>
@@ -74,7 +83,7 @@
     </div>
     <div class="stats">
       <div class="stat"><small>Обнаружение лица</small><strong id="face">Ожидание видео</strong></div>
-      <div class="stat"><small>Кадров обработано</small><strong id="frames">0</strong></div>
+      <div class="stat"><small>Кадров проанализировано</small><strong id="frames">0</strong></div>
       <div class="stat"><small>Оценка направления взгляда</small><strong id="gaze">—</strong></div>
     </div>
     <div style="margin-top:14px;background:#0d1527;border:1px solid var(--line);border-radius:999px;height:10px;overflow:hidden"><div id="progressBar" style="height:100%;width:0%;background:var(--accent);transition:width .15s"></div></div>
@@ -117,7 +126,7 @@ const calibrationHelp = document.getElementById("calibrationHelp");
 let landmarker = null;
 let modelInitPromise = null;
 let faceMeshSendQueue = Promise.resolve();
-let frameCount = 0;
+let frameCount = 0, overlayFrames=0;
 let rafId = null;
 let lastVideoTime = -1;
 let forceRenderFrame = false;
@@ -125,34 +134,14 @@ let recorder = null;
 let recordedChunks = [];
 let exporting = false;
 let processedBlobUrl = null;
-let calibrationSamples = [[], []];
-let gazeBaselines = [null, null];
-let smoothedGazes = [{ x: 0, y: 0, initialized:false }, { x: 0, y: 0, initialized:false }];
-let gazeHistory = [[], []];
-let calibrationStartTime = 0;
 let sourceObjectUrl = null;
-let lastMediaPipeTimestamp = 0;
-let lastAnalysisVideoTime = -1;
-let detectionInFlight = false;
 // Invalidates asynchronous detections when the user replays, seeks to a new source, or exports from the beginning.
 let trackingEpoch = 0;
-let cachedFaceLandmarks = [];
-let lastGoodFaceLandmarks = [];
-let lastGoodFaceVideoTime = -1;
-let faceTemporarilyTracked = false;
-let faceTracks = [null, null];
 let calibrationMode = false;
 let calibrationPoints = [];
 let latestGazeFeatures = null;
 let gazeFeatureHistory = [];
-let lastFeatureHistoryTime = -1;
 let calibratedMapping = null;
-let smoothedCalibratedPoint = null;
-let smoothedEyeOrigins = [null, null];
-let lastSmoothVideoTime = null;
-const CALIBRATION_FRAMES = 45;
-const SMOOTHING_TAU = 0.30; // seconds; stronger damping to suppress small iris-detection jumps
-const DEAD_ZONE = 0.16;
 
 async function initModel() {
   // Face Mesh's legacy Emscripten runtime is not re-entrant: concurrent
@@ -192,7 +181,7 @@ async function initModelOnce() {
   let mesh = null;
   const candidate = new window.FaceMesh({ locateFile: file => new URL(file, assetBase).href });
   candidate.setOptions({
-    maxNumFaces: 1,
+    maxNumFaces: 3,
     refineLandmarks: true,
     minDetectionConfidence: 0.35,
     minTrackingConfidence: 0.4
@@ -206,149 +195,111 @@ async function initModelOnce() {
   // Serialize all WASM calls. The legacy Face Mesh runtime must never receive
   // two overlapping send() calls, even if playback/export are started together.
   const sendFrame = image => {
-    const task = faceMeshSendQueue.then(() => mesh.send({ image }));
+    const task = faceMeshSendQueue.then(() => { latestResults={}; return mesh.send({image}); });
     faceMeshSendQueue = task.catch(() => {});
     return task;
   };
-  // Full-frame detection is followed by overlapping high-resolution crop scans
-  // whenever faces are missing or occupy only a small part of the image.
-  const analysisCanvas = document.createElement("canvas");
-  const analysisCtx = analysisCanvas.getContext("2d", { alpha: false, desynchronized: true });
-  const tileCanvas = document.createElement("canvas");
-  const tileCtx = tileCanvas.getContext("2d", { alpha: false, desynchronized: true });
-  const maxAnalysisSide = 960;
-  const maxTileSide = 640;
-  const mapTileLandmarks = (landmarks, x, y, width, height, imageWidth, imageHeight) =>
-    landmarks.map(point => ({ ...point, x: (x + point.x * width) / imageWidth, y: (y + point.y * height) / imageHeight }));
-  const faceWidth = face => {
-    const xs = face.map(point => point.x);
-    return Math.max(...xs) - Math.min(...xs);
-  };
-  const mergeFaces = (base, extra) => {
-    const merged = [...base];
-    for (const candidate of extra) {
-      const c = candidate[1] || candidate[0];
-      if (!merged.some(face => {
-        const p = face[1] || face[0];
-        return Math.hypot(p.x - c.x, p.y - c.y) < 0.11;
-      })) merged.push(candidate);
-    }
-    return merged.sort((a,b) => (a[1] || a[0]).x - (b[1] || b[0]).x).slice(0, 2);
-  };
-  const scanTile = async (sourceVideo, x, y, cropW, cropH) => {
-    const scale = Math.min(1, maxTileSide / Math.max(cropW, cropH));
-    const w = Math.max(1, Math.round(cropW * scale));
-    const h = Math.max(1, Math.round(cropH * scale));
-    if (tileCanvas.width !== w || tileCanvas.height !== h) {
-      tileCanvas.width = w;
-      tileCanvas.height = h;
-    }
-    tileCtx.drawImage(sourceVideo, x, y, cropW, cropH, 0, 0, w, h);
-    await sendFrame(tileCanvas);
-    return (latestResults.multiFaceLandmarks || []).map(face =>
-      mapTileLandmarks(face, x, y, cropW, cropH, sourceVideo.videoWidth, sourceVideo.videoHeight));
-  };
-  if (video.readyState >= 2 && video.videoWidth > 0) {
-    await sendFrame(video);
-    cachedFaceLandmarks = latestResults.multiFaceLandmarks || [];
-    lastAnalysisVideoTime = video.currentTime;
+  // Each analysis uses a frozen image. Never combine tiles from different times.
+  const snapshot = document.createElement("canvas");
+  const buffer = snapshot.getContext("2d",{alpha:false});
+  const tile = document.createElement("canvas");
+  const crop = tile.getContext("2d",{alpha:false});
+  let cursor = 0;
+  async function scan(x,y,w,h) {
+    const scale = Math.min(1,640/Math.max(w,h));
+    const tw=Math.max(1,Math.round(w*scale)), th=Math.max(1,Math.round(h*scale));
+    if(tile.width!==tw || tile.height!==th){tile.width=tw;tile.height=th;}
+    crop.drawImage(snapshot,x,y,w,h,0,0,tw,th);
+    await sendFrame(tile);
+    return (latestResults.multiFaceLandmarks||[]).map(face=>face.map(p=>({
+      ...p,x:(x+p.x*w)/snapshot.width,y:(y+p.y*h)/snapshot.height
+    })));
   }
-  // Lock onto the first detected person. From then on analyse only a crop
-  // around that person's last position; never fall back to a full-frame search.
-  let lockedFace = null;
-  let missedLockedFrames = 0;
-  let lockedFaceLost = false;
-  // Keep searching around the last known target through longer detector dropouts.
-  // At the normal analysis rate this is about 30 seconds; never switch to another person.
-  const MAX_MISSED_LOCKED_FRAMES = 240;
-  const boundsOf = face => {
-    const xs=face.map(p=>p.x), ys=face.map(p=>p.y);
-    return {cx:(Math.min(...xs)+Math.max(...xs))/2,cy:(Math.min(...ys)+Math.max(...ys))/2,
-      w:Math.max(.025,Math.max(...xs)-Math.min(...xs)),h:Math.max(.035,Math.max(...ys)-Math.min(...ys))};
-  };
   landmarker = {
-    detectForVideo: async sourceVideo => {
-      const imageWidth=sourceVideo.videoWidth, imageHeight=sourceVideo.videoHeight;
+    async detectForVideo(source,epoch,point) {
+      const scale=Math.min(1,1280/Math.max(source.videoWidth,source.videoHeight));
+      const W=Math.round(source.videoWidth*scale), H=Math.round(source.videoHeight*scale);
+      if(snapshot.width!==W||snapshot.height!==H){snapshot.width=W;snapshot.height=H;}
+      buffer.drawImage(source,0,0,W,H);
       let faces=[];
-      // Once the selected face has been lost for long enough, permanently stop
-      // detection for this pass. Never acquire a replacement person mid-video.
-      if (lockedFaceLost) {
-        return {faceLandmarks:[],locked:true,lost:true,missed:missedLockedFrames};
-      }
-      if (!lockedFace) {
-        const scale=Math.min(1,maxAnalysisSide/Math.max(imageWidth,imageHeight));
-        const w=Math.max(1,Math.round(imageWidth*scale)),h=Math.max(1,Math.round(imageHeight*scale));
-        if(analysisCanvas.width!==w||analysisCanvas.height!==h){analysisCanvas.width=w;analysisCanvas.height=h;}
-        analysisCtx.drawImage(sourceVideo,0,0,w,h);
-        await sendFrame(analysisCanvas);
+      if(lock && !point){
+        const side=Math.max(lock.w*W,lock.h*H)*Math.min(3.6,2.4+misses*.2);
+        const w=Math.min(W,side),h=Math.min(H,side);
+        faces=await scan(clamp(lock.x*W-w/2,0,W-w),clamp(lock.y*H-h/2,0,H-h),w,h);
+      } else {
+        await sendFrame(snapshot);
         faces=latestResults.multiFaceLandmarks||[];
-        if(!faces.length){
-          const cropW=Math.min(imageWidth,Math.ceil(imageWidth*.72)),cropH=Math.min(imageHeight,Math.ceil(imageHeight*.72));
-          const xs=[...new Set([Math.round((imageWidth-cropW)/2),0,imageWidth-cropW])];
-          const ys=[...new Set([Math.round((imageHeight-cropH)/2),0,imageHeight-cropH])];
-          const positions=[];
-          for(const y of ys)for(const x of xs)positions.push([x,y]);
-          positions.sort((a,b)=>Math.hypot(a[0]+cropW/2-imageWidth/2,a[1]+cropH/2-imageHeight/2)-Math.hypot(b[0]+cropW/2-imageWidth/2,b[1]+cropH/2-imageHeight/2));
-          for(const [x,y] of positions){
-            const found=await scanTile(sourceVideo,x,y,cropW,cropH);
-            if(found.length) faces=mergeFaces(faces,found);
+        if(epoch!==trackingEpoch)return null;
+        if(point && !pickFace(faces,point)){
+          const w=W*.48,h=H*.48;
+          faces=await scan(clamp(point.x*W-w/2,0,W-w),clamp(point.y*H-h/2,0,H-h),w,h);
+        } else if(!faces.length && !point){
+          // Spread the nine overlapping search windows over successive frames.
+          for(let i=0;i<2 && !faces.length && epoch===trackingEpoch;i++){
+            const k=[4,3,5,1,7,0,2,6,8][cursor++%9];
+            faces=await scan(k%3*W*.22,Math.floor(k/3)*H*.22,W*.56,H*.56);
           }
         }
-        if(faces.length){
-          // The initial target is the largest visible face, not whichever
-          // person MediaPipe happens to return first (often a background face).
-          faces.sort((a,b)=>{
-            const aa=boundsOf(a), bb=boundsOf(b);
-            return (bb.w*bb.h)-(aa.w*aa.h);
-          });
-          faces=faces.slice(0,1);
-          lockedFace=boundsOf(faces[0]);
-          missedLockedFrames=0;
-        }
-      } else {
-        // Keep the search window close to the selected face. Do not let it
-        // grow until it includes other people in the foreground/background.
-        const growth=1+Math.min(missedLockedFrames,5)*.045;
-        const cropW=Math.min(imageWidth,Math.max(imageWidth*.22,lockedFace.w*imageWidth*3.6*growth));
-        const cropH=Math.min(imageHeight,Math.max(imageHeight*.25,lockedFace.h*imageHeight*3.6*growth));
-        const x=Math.max(0,Math.min(imageWidth-cropW,lockedFace.cx*imageWidth-cropW/2));
-        const y=Math.max(0,Math.min(imageHeight-cropH,lockedFace.cy*imageHeight-cropH/2));
-        const found=await scanTile(sourceVideo,x,y,cropW,cropH);
-        if(found.length){
-          // Choose the candidate closest in position and apparent face size.
-          const ranked=found.map(face=>{
-            const b=boundsOf(face);
-            const distance=Math.hypot(b.cx-lockedFace.cx,b.cy-lockedFace.cy);
-            const sizeRatio=(b.w*b.h)/(lockedFace.w*lockedFace.h);
-            const sizePenalty=Math.abs(Math.log(Math.max(.01,sizeRatio)));
-            return {face,b,distance,sizeRatio,score:distance+sizePenalty*.025};
-          }).sort((a,b)=>a.score-b.score);
-          const match=ranked.find(item=>
-            item.distance<=Math.max(.11,Math.hypot(lockedFace.w,lockedFace.h)*1.15) &&
-            item.sizeRatio>=.30 && item.sizeRatio<=3.5
-          );
-          if(match){
-            const candidate=match.b;
-            lockedFace={cx:lockedFace.cx*.72+candidate.cx*.28,cy:lockedFace.cy*.72+candidate.cy*.28,
-              w:lockedFace.w*.78+candidate.w*.22,h:lockedFace.h*.78+candidate.h*.22};
-            faces=[match.face];
-            missedLockedFrames=0;
-          } else missedLockedFrames++;
-        } else missedLockedFrames++;
-        if (missedLockedFrames >= MAX_MISSED_LOCKED_FRAMES) lockedFaceLost = true;
       }
-      // If the selected person disappears, do not switch to anyone else.
-      // After a short grace period, stop searching until tracking is reset.
-      return {faceLandmarks:faces.slice(0,1),locked:!!lockedFace,lost:lockedFaceLost,missed:missedLockedFrames};
-    },
-    resetTracking: () => { lockedFace=null; missedLockedFrames=0; lockedFaceLost=false; }
+      if(epoch!==trackingEpoch)return null;
+      const match=pickFace(faces,point);
+      if(!match){misses++;return null;}
+      lock=match.box;
+      misses=0;
+      if(!anchor || point){anchor={...lock};anchorTime=point?lastAnalysisVideoTime:0;}
+      return match.face;
+    }
   };
-  lastMediaPipeTimestamp = 0;
-  statusEl.textContent = "MediaPipe Face Mesh подключён. Анализ лица и радужек готов.";
+  statusEl.textContent="Модель подключена. Ищем глаза…";
   return true;
 }
 
+const clamp=(v,min,max)=>Math.max(min,Math.min(max,v));
+let anchorTime=0;
+let lock=null,anchor=null,misses=0;
+function pickFace(faces,point){
+  const ranked=[];
+  for(const face of faces){
+    if(face.length<468)continue;
+    const xs=face.map(p=>p.x),ys=face.map(p=>p.y);
+    const x0=Math.min(...xs),y0=Math.min(...ys);
+    const w=Math.max(...xs)-x0,h=Math.max(...ys)-y0;
+    if(!(w>.01 && h>.01))continue;
+    const x=x0+w/2,y=y0+h/2;
+    let score=-w*h;
+    if(point){
+      if(Math.abs(point.x-x)>w*.6 || Math.abs(point.y-y)>h*.6)continue;
+      score=Math.hypot((point.x-x)/w,(point.y-y)/h);
+    }else if(lock){
+      const offset=Math.hypot((x-lock.x)/lock.w,(y-lock.y)/lock.h);
+      const ratio=w*h/(lock.w*lock.h);
+      if(offset>Math.min(.85,.56+misses*.04)||ratio<.56||ratio>1.8)continue;
+      score=offset+Math.abs(Math.log(ratio))*.55;
+    }
+    ranked.push({face,box:{x,y,w,h},score});
+  }
+  ranked.sort((a,b)=>a.score-b.score);
+  if(lock && !point && ranked.length>1 && ranked[1].score-ranked[0].score<.14)return null;
+  return ranked[0];
+}
 
+// Measure iris displacement along the actual eye axis, in pixels, including head roll.
+function eye(p,a,b,upper,lower,iris){
+  const px=i=>({x:p[i].x*canvas.width,y:p[i].y*canvas.height});
+  const A=px(a), B=px(b), U=px(upper), L=px(lower);
+  const width=Math.hypot(B.x-A.x,B.y-A.y);
+  if(width<4)return null;
+  const c=(B.x-A.x)/width,s=(B.y-A.y)/width;
+  const gap=(L.y-U.y)*c-(L.x-U.x)*s;
+  const origin={x:(A.x+B.x)/2,y:(A.y+B.y)/2};
+  if(gap<width*.105)return {origin,closed:true};
+  if(!p[iris])return {origin};
+  const I=px(iris);
+  const x=((I.x-A.x)*c+(I.y-A.y)*s)/width*2-1;
+  const y=((I.y-U.y)*c-(I.x-U.x)*s-gap/2)*2/Math.max(gap,width*.24);
+  if(!Number.isFinite(x+y)||Math.abs(x)>.95||Math.abs(y)>1.25)return {origin};
+  return {origin:I,x,y,weight:Math.min(1,gap/width*3)*width};
+}
 function estimateHeadPose(pts) {
   // Приближённая ориентация головы по ключевым точкам Face Mesh.
   // Это не полноценная 3D-реконструкция, но помогает не терять направление,
@@ -364,23 +315,6 @@ function estimateHeadPose(pts) {
     y: (nose.y - faceCenterY) / faceHeight
   };
 }
-function eyeGaze(pts, irisIds, cornerA, cornerB, upperId, lowerId) {
-  const iris = irisIds.map(i => pts[i]);
-  const cx = iris.reduce((sum, point) => sum + point.x, 0) / iris.length;
-  const cy = iris.reduce((sum, point) => sum + point.y, 0) / iris.length;
-  const a = pts[cornerA], b = pts[cornerB], up = pts[upperId], low = pts[lowerId];
-  const minX = Math.min(a.x,b.x), maxX = Math.max(a.x,b.x);
-  const minY = Math.min(up.y,low.y), maxY = Math.max(up.y,low.y);
-  const width = maxX - minX, height = maxY - minY;
-  // Eye apertures can become extremely narrow in compressed/mobile video.
-  // Keep the iris estimate instead of discarding the whole gaze result.
-  if (width < 0.008 || height < 0.0007) return null;
-  const nx = (cx - minX) / width, ny = (cy - minY) / height;
-  if (nx < -0.35 || nx > 1.35 || ny < -0.75 || ny > 1.75) return null;
-  return { x: Math.max(-1,Math.min(1,(nx-.5)*2)), y: Math.max(-1,Math.min(1,(ny-.5)*2)),
-    center:{x:(a.x+b.x)/2,y:(up.y+low.y)/2} };
-}
-
 function solveLinearSystem(matrix, vector) {
   const a = matrix.map((row, i) => [...row, vector[i]]), n = vector.length;
   for (let col=0;col<n;col++) {
@@ -393,15 +327,11 @@ function solveLinearSystem(matrix, vector) {
   }
   return a.map(row=>row[n]);
 }
-function fitCalibration() {
-  const n = 7;
-  if (calibrationPoints.length < 9 || calibrationPoints.some(sample => sample.features.length !== n)) {
-    calibratedMapping = null;
-    return false;
-  }
+function train(samples){
+  const n=7;
   const xtx = Array.from({length:n}, () => Array(n).fill(0));
   const bx = Array(n).fill(0), by = Array(n).fill(0);
-  for (const sample of calibrationPoints) {
+  for (const sample of samples) {
     const f = sample.features;
     for (let i=0;i<n;i++) {
       bx[i] += f[i] * sample.x;
@@ -411,8 +341,20 @@ function fitCalibration() {
   }
   for (let i=0;i<n-1;i++) xtx[i][i] += 0.002;
   const x = solveLinearSystem(xtx,bx), y = solveLinearSystem(xtx,by);
-  if (!x || !y) { calibratedMapping = null; return false; }
-  calibratedMapping = {x,y};
+  return x && y ? {x,y} : null;
+}
+function fitCalibration(){
+  if(calibrationPoints.length<9)return false;
+  calibratedMapping=train(calibrationPoints);
+  if(!calibratedMapping)return false;
+  // Predict each target using only the other points. Error is normalized by frame diagonal.
+  const errors=calibrationPoints.map((sample,i)=>{
+    const model=train(calibrationPoints.filter((_,j)=>i!==j));
+    if(!model)return Infinity;
+    const diff=k=>model[k].reduce((v,w,j)=>v+w*sample.features[j],0)-sample[k];
+    return Math.hypot(diff("x")*canvas.width,diff("y")*canvas.height)/Math.hypot(canvas.width,canvas.height);
+  }).sort((a,b)=>a-b);
+  calibratedMapping.error=(100*errors[Math.floor(errors.length/2)]).toFixed(1);
   return true;
 }
 function predictCalibratedPoint(features) {
@@ -453,8 +395,8 @@ function drawRay(origin, gaze, color, eyeIndex = 0, calibratedPoint = null) {
     return;
   }
 
-  const ux = gaze.x / mag;
-  const uy = gaze.y / mag;
+  const ux = gaze.x / (mag||1);
+  const uy = gaze.y / (mag||1);
   // Extend the ray to the visible frame boundary so it can visibly reach
   // objects anywhere along the estimated line of sight.
   const tx = ux > 0 ? (canvas.width - origin.x) / ux : (ux < 0 ? -origin.x / ux : Infinity);
@@ -542,248 +484,218 @@ function drawRay(origin, gaze, color, eyeIndex = 0, calibratedPoint = null) {
 
   ctx.restore();
 }
-async function renderFrame(scheduleNext = true) {
-  if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0 && (video.currentTime !== lastVideoTime || forceRenderFrame)) {
-    forceRenderFrame = false;
-    lastVideoTime = video.currentTime;
-    const outputScale = Math.min(1, 1920 / Math.max(video.videoWidth, video.videoHeight));
-    const outputWidth = Math.max(1, Math.round(video.videoWidth * outputScale));
-    const outputHeight = Math.max(1, Math.round(video.videoHeight * outputScale));
-    if (canvas.width !== outputWidth || canvas.height !== outputHeight) {
-      canvas.width = outputWidth;
-      canvas.height = outputHeight;
+const timeline=document.getElementById("timeline"), clock=document.getElementById("clock");
+const selectBtn=document.getElementById("selectFace"), speed=document.getElementById("speed");
+const DEAD_ZONE=.075;
+let selecting=false, pending=null, overlay=null, lastAnalysisVideoTime=-1;
+function resetPass(start=anchor){
+  trackingEpoch++;
+  lock=start; misses=0;
+  calibrationMode=selecting=false;
+  selectBtn.textContent="Выбрать лицо";
+  overlay=latestGazeFeatures=null;
+  gazeFeatureHistory=[];
+  lastVideoTime=lastAnalysisVideoTime=-1;
+  frameCount=overlayFrames=0;
+  framesEl.textContent="0";
+}
+function measure(p,t){
+  latestGazeFeatures=null;
+  if(!p){
+    faceEl.textContent=lock?"Ищем выбранное лицо":"Поиск лица";
+    gazeEl.textContent="Нет измерения";
+    if(misses>=4)statusEl.textContent="Если лицо переместилось, нажмите «Выбрать лицо» и коснитесь его в кадре.";
+    gazeFeatureHistory=[];
+    return null;
+  }
+  faceEl.textContent="Лицо в кадре";
+  const pair=[eye(p,33,133,159,145,468),eye(p,362,263,386,374,473)];
+  const visible=pair.filter(e=>e && !e.closed);
+  const good=visible.filter(e=>e.weight);
+  if(!visible.length){
+    gazeEl.textContent="Глаза закрыты или слишком малы";
+    gazeFeatureHistory=[];
+    return null;
+  }
+  const head=estimateHeadPose(p);
+  const disagree=good.length===2 && (Math.abs(good[0].x-good[1].x)>.45 || Math.abs(good[0].y-good[1].y)>.6);
+  if(disagree)good.length=0;
+  if(good.length===2){
+    const [a,b]=good;
+    latestGazeFeatures=[a.x,a.y,b.x,b.y,head.x,head.y,1];
+    gazeFeatureHistory=gazeFeatureHistory.filter(v=>t>v.time && t-v.time<.2);
+    gazeFeatureHistory.push({features:latestGazeFeatures,time:t});
+  }else gazeFeatureHistory=[];
+  const mean=k=>good.reduce((s,e)=>s+e[k]*e.weight,0)/good.reduce((s,e)=>s+e.weight,0);
+  const angle=Math.atan2((p[263].y-p[33].y)*canvas.height,(p[263].x-p[33].x)*canvas.width);
+  const x=good.length?mean("x"):0,y=good.length?mean("y"):0;
+  const gain=good.length ? .35:1;
+  const dir={x:x*Math.cos(angle)-y*Math.sin(angle)+head.x*gain,
+             y:x*Math.sin(angle)+y*Math.cos(angle)+head.y*gain};
+  const target=predictCalibratedPoint(latestGazeFeatures);
+  if(overlay && overlay.count===good.length && t>overlay.t && t-overlay.t<.25){
+    const jump=Math.hypot(dir.x-overlay.dir.x,dir.y-overlay.dir.y);
+    const alpha=1-Math.exp(-(t-overlay.t)/(jump>.16 ? .04:.115));
+    for(const k of ["x","y"]){
+      dir[k]=overlay.dir[k]+alpha*(dir[k]-overlay.dir[k]);
+      if(target && overlay.target)target[k]=overlay.target[k]+alpha*(target[k]-overlay.target[k]);
     }
-    // Кадр всегда отображается, даже если модель распознавания пока не загрузилась.
-    ctx.drawImage(video,0,0,canvas.width,canvas.height);
-
-    if (landmarker) {
-      let result = { faceLandmarks: cachedFaceLandmarks, temporarilyTracked: faceTemporarilyTracked };
-      // Run Face Mesh about 8 times per second; draw the video between detections.
-      if ((lastAnalysisVideoTime < 0 || video.currentTime - lastAnalysisVideoTime >= 0.12) && !detectionInFlight) {
-        const analysisTime = video.currentTime;
-        const analysisEpoch = trackingEpoch;
-        const timestamp = Math.max(performance.now(), lastMediaPipeTimestamp + 1);
-        lastAnalysisVideoTime = analysisTime;
-        detectionInFlight = true;
-        landmarker.detectForVideo(video, timestamp).then(detected => {
-          if (analysisEpoch !== trackingEpoch) return;
-          cachedFaceLandmarks = detected.faceLandmarks || [];
-          faceTemporarilyTracked = false;
-          if (cachedFaceLandmarks.length) {
-            lastGoodFaceLandmarks = cachedFaceLandmarks;
-            lastGoodFaceVideoTime = analysisTime;
-          } else if (lastGoodFaceLandmarks.length && analysisTime - lastGoodFaceVideoTime <= 0.45) {
-            cachedFaceLandmarks = lastGoodFaceLandmarks;
-            faceTemporarilyTracked = true;
-          }
-          lastMediaPipeTimestamp = timestamp;
-        }).catch(e => {
-          if (analysisEpoch !== trackingEpoch) return;
-          console.error("Ошибка анализа кадра:", e);
-          statusEl.textContent = "Ошибка анализа кадра: " + (e?.message || "неизвестная ошибка");
-        }).finally(() => { detectionInFlight = false; });
+  }
+  const mode=["По голове · грубо","Одна радужка","Обе радужки"][good.length];
+  const center=Math.hypot(dir.x,dir.y)<DEAD_ZONE;
+  const label=Math.abs(dir.x)>Math.abs(dir.y)?(dir.x<0?"влево":"вправо"):(dir.y<0?"вверх":"вниз");
+  gazeEl.textContent=mode+" · "+(target?"по калибровке":center?"прямо · кольца":label);
+  if(!exporting && !selecting && !calibrationMode)statusEl.textContent=target?"Точка показывает оценку взгляда по калибровке.":"Розовый луч — оценка по глазам. Жёлтый — по голове. Кольца означают взгляд примерно прямо.";
+  return {t,dir,target,count:good.length,origins:visible.map(e=>e.origin)};
+}
+function paint(){
+  if(video.readyState<2)return;
+  ctx.drawImage(video,0,0,canvas.width,canvas.height);
+  if(!overlay||calibrationMode||selecting)return;
+  if(Math.abs(video.currentTime-overlay.t)>.23){
+    gazeEl.textContent="Анализ отстаёт · попробуйте 0.5×";
+    return;
+  }
+  const {dir,target,origins,count}=overlay;
+  if(exporting)overlayFrames++;
+  origins.forEach((o,i)=>drawRay(o,dir,count?"#ff4f79":"#ffbf47",i,target));
+  if(target){
+    ctx.save();ctx.strokeStyle="white";ctx.lineWidth=2;ctx.beginPath();
+    ctx.arc(target.x,target.y,Math.max(6,canvas.width/110),0,2*Math.PI);ctx.stroke();ctx.restore();
+  }
+}
+async function analyze(point=null){
+  const epoch=trackingEpoch;
+  while(pending)await pending;
+  if(epoch!==trackingEpoch||video.seeking||video.readyState<2||!landmarker)return;
+  const t=video.currentTime;
+  lastAnalysisVideoTime=t;
+  if(!point && anchor && t+.04<anchorTime){
+    lock=anchor;
+    faceEl.textContent="До выбора лица";
+    gazeEl.textContent="Ожидание выбранного момента";
+    overlay=latestGazeFeatures=null;
+    return false;
+  }
+  pending=(async()=>{
+    try{
+      const p=await landmarker.detectForVideo(video,epoch,point);
+      if(epoch!==trackingEpoch)return;
+      framesEl.textContent=String(++frameCount);
+      overlay=measure(p,t);
+      if(video.paused)paint();
+      return !!p;
+    }catch(error){
+      if(epoch===trackingEpoch){
+        overlay=latestGazeFeatures=null;
+        diagnosticEl.textContent="Ошибка анализа кадра: "+error.message;
+        gazeEl.textContent="Ошибка анализа";
       }
-      if (!result.temporarilyTracked) result = { faceLandmarks: cachedFaceLandmarks };
-    frameCount++;
-    framesEl.textContent = String(frameCount);
-    if (result.faceLandmarks && result.faceLandmarks.length) {
-      const faces = result.faceLandmarks.slice(0, 1);
-      const palette = ["#ff4f79", "#65e6d3"];
-      const labels = [];
-      const usedTracks = new Set();
-      const trackedFaces = faces.slice(0,1).map(p => ({ landmarks: p, trackIndex: 0 }));
-      const median = values => {
-        const sorted = [...values].sort((a,b)=>a-b);
-        return sorted[Math.floor(sorted.length/2)];
-      };
-      trackedFaces.forEach((tracked, faceIndex) => {
-        const p = tracked.landmarks;
-        const trackIndex = tracked.trackIndex;
-        const color = palette[trackIndex];
-        faceEl.textContent = result.temporarilyTracked
-          ? `Временно удерживается позиция: ${faces.length}`
-          : `Обнаружено людей: ${faces.length}`;
-        const headPose = estimateHeadPose(p);
-        const fallbackEye = (cornerA, cornerB, upperId, lowerId) => {
-          const a=p[cornerA], b=p[cornerB], up=p[upperId], low=p[lowerId];
-          if (!a || !b || !up || !low) return null;
-          return {
-            x: Math.max(-0.38,Math.min(0.38,headPose.x)),
-            y: Math.max(-0.38,Math.min(0.38,headPose.y)),
-            center:{x:(a.x+b.x)/2,y:(up.y+low.y)/2}
-          };
-        };
-        // If refined iris landmarks are absent or an eyelid hides the iris,
-        // draw a visible head-pose estimate from the eye locations instead
-        // of reporting a face with no laser at all.
-        const hasIris = p.length >= 478;
-        const left = (hasIris ? eyeGaze(p,[468,469,470,471,472],33,133,159,145) : null)
-          || fallbackEye(33,133,159,145);
-        const right = (hasIris ? eyeGaze(p,[473,474,475,476,477],362,263,386,374) : null)
-          || fallbackEye(362,263,386,374);
-        if (!left || !right) {
-          labels.push(`Человек ${faceIndex+1}: положение глаз не определено`);
-          return;
-        }
-        const o1={x:left.center.x*canvas.width,y:left.center.y*canvas.height};
-        const o2={x:right.center.x*canvas.width,y:right.center.y*canvas.height};
-        const rawX = (left.x + right.x) / 2;
-        const rawY = (left.y + right.y) / 2;
-        const gazeFeatures = [left.x, left.y, right.x, right.y, headPose.x, headPose.y, 1];
-        latestGazeFeatures = gazeFeatures;
-        if (trackIndex === 0 && Math.abs(video.currentTime - lastFeatureHistoryTime) >= 0.045) {
-          gazeFeatureHistory.push({ time: video.currentTime, features: [...gazeFeatures] });
-          lastFeatureHistoryTime = video.currentTime;
-          gazeFeatureHistory = gazeFeatureHistory.filter(sample => video.currentTime - sample.time <= 1.2);
-        }
-        if (!gazeBaselines[trackIndex]) {
-          calibrationSamples[trackIndex].push({x:rawX, y:rawY, hx:headPose.x, hy:headPose.y});
-          const elapsed = Math.max(0, video.currentTime - calibrationStartTime);
-          if (elapsed >= 2.0 && calibrationSamples[trackIndex].length >= 8) {
-            gazeBaselines[trackIndex] = {
-              x: median(calibrationSamples[trackIndex].map(v=>v.x)),
-              y: median(calibrationSamples[trackIndex].map(v=>v.y)),
-              hx: median(calibrationSamples[trackIndex].map(v=>v.hx)),
-              hy: median(calibrationSamples[trackIndex].map(v=>v.hy))
-            };
-          }
-        }
-        const baseline = gazeBaselines[trackIndex];
-        // Estimate absolute gaze direction instead of subtracting the first
-        // seconds of the clip. The old neutral-baseline assumption was wrong
-        // whenever the person was already looking off-centre at video start.
-        // Iris position is the primary signal; head pose adds a smaller correction.
-        const target = {
-          x: rawX * 0.88 + headPose.x * 0.12,
-          y: rawY * 0.90 + headPose.y * 0.10
-        };
-        target.x = Math.max(-0.38,Math.min(0.38,target.x));
-        target.y = Math.max(-0.38,Math.min(0.38,target.y));
-        const dt=lastSmoothVideoTime==null?0.12:Math.max(0.04,Math.min(0.5,video.currentTime-lastSmoothVideoTime));
-        lastSmoothVideoTime=video.currentTime;
-        const alpha=1-Math.exp(-dt/SMOOTHING_TAU);
-        const history=gazeHistory[0];history.push({x:target.x,y:target.y});if(history.length>5)history.shift();
-        const med=key=>{const a=history.map(v=>v[key]).sort((a,b)=>a-b);return a[Math.floor(a.length/2)];};
-        const filtered={x:med("x"),y:med("y")};
-        const smooth=smoothedGazes[0];
-        if(!smooth.initialized){smooth.x=filtered.x;smooth.y=filtered.y;smooth.initialized=true;}
-        else {smooth.x+=(filtered.x-smooth.x)*alpha;smooth.y+=(filtered.y-smooth.y)*alpha;}
-        const origins=[o1,o2].map((o,i)=>{
-          if(!smoothedEyeOrigins[i])smoothedEyeOrigins[i]={...o};
-          else {smoothedEyeOrigins[i].x+=(o.x-smoothedEyeOrigins[i].x)*alpha;smoothedEyeOrigins[i].y+=(o.y-smoothedEyeOrigins[i].y)*alpha;}
-          return smoothedEyeOrigins[i];
-        });
-        const predictedPoint=predictCalibratedPoint(gazeFeatures);
-        if(predictedPoint){
-          if(!smoothedCalibratedPoint)smoothedCalibratedPoint={...predictedPoint};
-          else {smoothedCalibratedPoint.x+=(predictedPoint.x-smoothedCalibratedPoint.x)*alpha*.7;smoothedCalibratedPoint.y+=(predictedPoint.y-smoothedCalibratedPoint.y)*alpha*.7;}
-        }
-        const calibratedPoint=predictedPoint?smoothedCalibratedPoint:null;
-        // Keep the source frame and gaze analysis visible during calibration,
-        // but hide every laser overlay until the user places a calibration point.
-        if (!calibrationMode) {
-        drawRay(origins[0],smooth,color,trackIndex*2,calibratedPoint);
-        drawRay(origins[1],smooth,color,trackIndex*2+1,calibratedPoint);
-        if (calibratedPoint) {
-          const rr=Math.max(8,canvas.width/90), halo=ctx.createRadialGradient(calibratedPoint.x,calibratedPoint.y,0,calibratedPoint.x,calibratedPoint.y,rr*2.6);
-          halo.addColorStop(0,"rgba(255,255,255,.98)");halo.addColorStop(.2,color+"dd");halo.addColorStop(1,color+"00");
-          ctx.fillStyle=halo;ctx.beginPath();ctx.arc(calibratedPoint.x,calibratedPoint.y,rr*2.6,0,Math.PI*2);ctx.fill();
-          ctx.strokeStyle="#fff";ctx.lineWidth=Math.max(1.5,canvas.width/700);ctx.beginPath();ctx.arc(calibratedPoint.x,calibratedPoint.y,rr*.7,0,Math.PI*2);ctx.stroke();
-        }
-        [o1,o2].forEach(o=>{
-          ctx.fillStyle=color;
-          ctx.beginPath();
-          ctx.arc(o.x,o.y,Math.max(3,canvas.width/250),0,Math.PI*2);
-          ctx.fill();
-        });
-        }
-        const horizontal = smooth.x < -DEAD_ZONE ? "влево" : smooth.x > DEAD_ZONE ? "вправо" : "по центру";
-        const vertical = smooth.y < -DEAD_ZONE ? "вверх" : smooth.y > DEAD_ZONE ? "вниз" : "по центру";
-        labels.push(`Человек ${trackIndex+1}: ${!hasIris ? "приблизительно по положению головы" : (baseline ? horizontal + " / " + vertical : "калибровка")}`);
-      });
-      gazeEl.textContent = labels.join(" · ");
-      statusEl.textContent = faces.length === 2
-        ? "Анализируются оба человека отдельно. Направление взгляда приблизительное."
-        : "Анализируется один человек. Направление взгляда приблизительное.";
-    } else {
-      faceEl.textContent = "Повторный поиск лица…";
-      gazeEl.textContent = "Ожидание надёжного обнаружения"; 
-      statusEl.textContent = "Лицо пока не подтверждено. Повторяем поиск по увеличенным областям кадра…";
-    }
-      } else {
-        faceEl.textContent = "Face Mesh не загружен";
-        gazeEl.textContent = "Видео воспроизводится без анализа";
-      }
+    }finally{pending=null;}
+  })();
+  return pending;
+}
+async function renderFrame(scheduleNext=true){
+  if(video.readyState>=2 && !video.seeking && (video.currentTime!==lastVideoTime || forceRenderFrame)){
+    forceRenderFrame=false;
+    lastVideoTime=video.currentTime;
+    timeline.value=lastVideoTime;
+    clock.textContent=lastVideoTime.toFixed(2)+" с";
+    if(landmarker && !pending && !calibrationMode && !selecting &&
+       (lastAnalysisVideoTime<0 || lastVideoTime-lastAnalysisVideoTime>=.055))analyze();
+    paint();
   }
   if (exporting && Number.isFinite(video.duration) && video.duration > 0) {
     const pct = Math.min(100, Math.round(video.currentTime / video.duration * 100));
     progressBar.style.width = pct + "%";
-    progressText.textContent = `Обработано ${pct}% · ${video.currentTime.toFixed(1)} из ${video.duration.toFixed(1)} сек. · кадров с визуализацией: ${frameCount}`;
+    progressText.textContent = `Обработано ${pct}% · ${video.currentTime.toFixed(1)} из ${video.duration.toFixed(1)} сек. · измерений: ${frameCount}`;
   }
   if (scheduleNext && !video.paused && !video.ended) rafId=requestAnimationFrame(renderFrame);
 }
 
-calibrateBtn.addEventListener("click", async () => {
-  if (!video.src) {
-    statusEl.textContent = "Сначала загрузите видео.";
-    return;
-  }
-  if (!video.paused) {
-    statusEl.textContent = "Сначала нажмите «Пауза», затем добавьте точку калибровки.";
-    return;
-  }
-
+function pauseSource(){
+  video.pause();
+  cancelAnimationFrame(rafId);
   resultVideo.pause();
-  resultVideo.style.display = "none";
-  canvas.style.display = "block";
-
-  // If the user has not started playback yet, initialize Face Mesh and briefly
-  // advance the video so at least one real frame can be analysed.
-  calibrateBtn.disabled = true;
-  try {
-    if (!landmarker) {
-      statusEl.textContent = "Подготавливаем распознавание лица для калибровки…";
-      await initModel();
-    }
-    if (!latestGazeFeatures) {
-      statusEl.textContent = "Находим лицо на кадре…";
-      if (video.ended) video.currentTime = 0;
-      await video.play();
-      renderFrame();
-      const deadline = Date.now() + 4000;
-      while (!latestGazeFeatures && Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
-      video.pause();
-      cancelAnimationFrame(rafId);
-      rafId = null;
-    }
-    if (!latestGazeFeatures) {
-      statusEl.textContent = "Лицо не удалось распознать. Проверьте, что оно хорошо видно, затем попробуйте ещё раз.";
-      return;
-    }
-    calibrationMode = true;
-    forceRenderFrame = true;
-    renderFrame(false);
-    statusEl.textContent = "Режим калибровки включён: нажмите на предмет в кадре, на который смотрит человек. Лазеры скрыты до добавления точки.";
-  } catch (error) {
-    console.error("Ошибка подготовки калибровки:", error);
-    statusEl.textContent = "Не удалось подготовить калибровку: " + (error?.message || "ошибка распознавания лица.");
-  } finally {
-    calibrateBtn.disabled = false;
+  resultVideo.style.display="none";
+  canvas.style.display="block";
+}
+pauseBtn.onclick=async()=>{
+  pauseSource();
+  if(!selecting && !calibrationMode && landmarker)await analyze();
+};
+speed.onchange=()=>{video.playbackRate=Number(speed.value);};
+timeline.oninput=()=>{
+  pauseSource();
+  resetPass(Number(timeline.value)<=anchorTime+.05?anchor:lock);
+  video.currentTime=Number(timeline.value);
+  clock.textContent=video.currentTime.toFixed(2)+" с";
+};
+video.onseeked=()=>{
+  if(!exporting && video.paused){paint();if(landmarker)analyze();}
+};
+video.onended=()=>{
+  if(!exporting){
+    timeline.value=video.currentTime;
+    clock.textContent=video.currentTime.toFixed(2)+" с";
+    if(landmarker)analyze();
   }
-});
-clearCalibrationBtn.addEventListener("click",()=>{
-  calibrationPoints=[];calibratedMapping=null;smoothedCalibratedPoint=null;calibrationMode=false;
-  calibrationHelp.textContent="Калибровка сброшена. Добавьте минимум девять контрольных точек по разным частям кадра.";
-  statusEl.textContent="Калибровка сброшена.";
-});
-canvas.addEventListener("click",event=>{
-  if(!calibrationMode||!latestGazeFeatures)return;
+};
+selectBtn.onclick=()=>{
+  pauseSource();
+  selecting=!selecting; calibrationMode=false;
+  selectBtn.textContent=selecting?"Отменить выбор":"Выбрать лицо";
+  paint();
+  statusEl.textContent=selecting?"Коснитесь центра лица. При успешном выборе предыдущая калибровка сбросится.":"Выбор отменён.";
+};
+calibrateBtn.onclick=async()=>{
+  pauseSource();
+  selecting=false;
+  selectBtn.textContent="Выбрать лицо";
+  const epoch=trackingEpoch;
+  calibrateBtn.disabled=true;
+  try{
+    await initModel();
+    if(epoch!==trackingEpoch || !video.paused)return;
+    await analyze();
+    if(epoch!==trackingEpoch || !video.paused)return;
+    calibrationMode=!!latestGazeFeatures;
+    paint();
+    statusEl.textContent=calibrationMode?"Коснитесь объекта, на который человек точно смотрит.":"Нужны обе радужки. Выберите другой момент на шкале.";
+  }catch(e){statusEl.textContent=e.message;}
+  finally{if(!exporting)calibrateBtn.disabled=false;}
+};
+clearCalibrationBtn.onclick=()=>{
+  calibrationPoints=[];calibratedMapping=null;calibrationMode=false;
+  if(overlay)overlay.target=null;
+  calibrationHelp.textContent="Калибровка сброшена. Нужны 9 разных направлений взгляда.";
+  paint();
+};
+canvas.addEventListener("click",async event=>{
+  if(exporting || (!selecting && !calibrationMode))return;
   const rect=canvas.getBoundingClientRect(),scale=Math.min(rect.width/canvas.width,rect.height/canvas.height);
   const drawnW=canvas.width*scale,drawnH=canvas.height*scale,offsetX=(rect.width-drawnW)/2,offsetY=(rect.height-drawnH)/2;
   const px=(event.clientX-rect.left-offsetX)/drawnW,py=(event.clientY-rect.top-offsetY)/drawnH;
   if(px<0||px>1||py<0||py>1)return;
+
+  if(selecting){
+    const epoch=++trackingEpoch;
+    try{
+      await initModel();
+      if(epoch!==trackingEpoch||!selecting)return;
+      const found=await analyze({x:px,y:py});
+      if(epoch!==trackingEpoch)return;
+      if(found){
+        gazeFeatureHistory=[];
+        selecting=false;
+        selectBtn.textContent="Выбрать лицо";
+        clearCalibrationBtn.onclick();
+        statusEl.textContent="Лицо выбрано. При повторе и экспорте анализ начнётся с этого момента.";
+      }else statusEl.textContent="Лицо в этой точке не найдено. Коснитесь центра лица ещё раз.";
+    }catch(e){statusEl.textContent=e.message;}
+    return;
+  }
+  if(!latestGazeFeatures)return;
   // A paused frame produces the same gaze features each time. Reject duplicate
   // samples so the calibration cannot silently fit several screen points to one gaze.
   const recentFeatures = gazeFeatureHistory.filter(sample => Math.abs(video.currentTime - sample.time) <= 0.3).map(sample => sample.features);
@@ -803,22 +715,25 @@ canvas.addEventListener("click",event=>{
     calibrationHelp.textContent="Точка не добавлена: для каждой точки нужен отдельный кадр с другим направлением взгляда. После смены кадра снова нажмите «Добавить точку калибровки».";
     return;
   }
-  calibrationPoints.push({features,x:px,y:py});smoothedCalibratedPoint=null;calibrationMode=false;
-  forceRenderFrame = true;
-  renderFrame(false);
+
+  calibrationPoints.push({features,x:px,y:py});
+  calibrationMode=false;
   const trained=fitCalibration();
-  calibrationHelp.textContent=trained?`Калибровка обучена по ${calibrationPoints.length} точкам. Для проверки используйте разные зоны кадра.`:`Точка сохранена: ${calibrationPoints.length}/9. Осталось добавить ${Math.max(0,9-calibrationPoints.length)} точек в разных частях кадра.`;
+  if(overlay)overlay.target=predictCalibratedPoint(latestGazeFeatures);
+  paint();
+  calibrationHelp.textContent=trained?`Калибровка обучена по ${calibrationPoints.length} точкам. Медианная ошибка при проверке каждой точки по остальным — ${calibratedMapping.error}% диагонали кадра. На новых кадрах ошибка может отличаться.`:`Точка сохранена: ${calibrationPoints.length}/9. Осталось добавить ${Math.max(0,9-calibrationPoints.length)} точек в разных частях кадра.`;
   statusEl.textContent=trained?`Калибровка готова по ${calibrationPoints.length} точкам.`:`Точка сохранена (${calibrationPoints.length}/9). Добавьте следующую.`;
 });
 async function prepareVideoSource(source, label, isRemote=false) {
   // Сначала открываем и декодируем само видео. Модель анализа не должна
   // блокировать предварительную загрузку и показ выбранного файла.
   video.pause();
-  trackingEpoch++;
-  landmarker?.resetTracking?.();
+
+  anchor=null;anchorTime=0;resetPass();
+  timeline.disabled=selectBtn.disabled=true;
+  calibrationPoints=[];calibratedMapping=null;
   cancelAnimationFrame(rafId);
   rafId = null;
-  calibrationPoints = []; calibratedMapping = null; smoothedCalibratedPoint = null; calibrationMode = false; latestGazeFeatures = null; gazeFeatureHistory = []; lastFeatureHistoryTime = -1;
   calibrateBtn.disabled = true; clearCalibrationBtn.disabled = true;
   calibrationHelp.textContent = "Для нового видео выполните калибровку заново: минимум девять точек, на которые человек точно смотрит.";
 
@@ -891,20 +806,12 @@ async function prepareVideoSource(source, label, isRemote=false) {
     framesEl.textContent = "0";
     faceEl.textContent = "Ожидание анализа";
     gazeEl.textContent = "—";
-    calibrationSamples = [[], []];
-    gazeBaselines = [null, null];
-    calibrationPoints = []; calibratedMapping = null; smoothedCalibratedPoint = null; calibrationMode = false; latestGazeFeatures = null;
-    smoothedGazes = [{x:0,y:0,initialized:false},{x:0,y:0,initialized:false}];
-    gazeHistory=[[],[]];smoothedEyeOrigins=[null,null];lastSmoothVideoTime=null;
-    calibrationStartTime = 0;
-    lastVideoTime = -1;
-    lastMediaPipeTimestamp = 0;
-    lastAnalysisVideoTime = -1;
-    cachedFaceLandmarks = [];
-    lastGoodFaceLandmarks = [];
-    lastGoodFaceVideoTime = -1;
-    faceTemporarilyTracked = false;
-    faceTracks = [null, null];
+
+    timeline.max=Number.isFinite(video.duration)?video.duration:0;
+    timeline.disabled=!(Number(timeline.max)>0);
+    selectBtn.disabled=false;
+    timeline.value=0;clock.textContent="0.00 с";
+    video.playbackRate=Number(speed.value);
 
     statusEl.textContent = `Видео загружено (${label}). Нажмите «Воспроизвести» для просмотра и анализа или «Обработать видео целиком» для экспорта.`;
     // Do not start export automatically: keep the source video ready for
@@ -990,44 +897,20 @@ playBtn.addEventListener("click", async () => {
         if (!video.paused) statusEl.textContent = "Видео воспроизводится без анализа. Причина показана ниже.";
       });
     }
-    const restartingFromBeginning = video.ended || video.currentTime < 0.05;
-    if (restartingFromBeginning) {
-      // Explicitly rewind ended media before asking the browser to play it again.
-      if (video.ended) video.currentTime = 0;
-      trackingEpoch++;
-      // A replay starts a fresh tracking pass. Clear every frame-derived cache
-      // and the face lock, while preserving the user's learned gaze calibration.
-      landmarker?.resetTracking?.();
-      cachedFaceLandmarks = [];
-      lastGoodFaceLandmarks = [];
-      lastGoodFaceVideoTime = -1;
-      faceTemporarilyTracked = false;
-      faceTracks = [null, null];
-      gazeHistory = [[], []];
-      smoothedGazes = [{x:0,y:0,initialized:false},{x:0,y:0,initialized:false}];
-      smoothedEyeOrigins = [null, null];
-      smoothedCalibratedPoint = null;
-      latestGazeFeatures = null;
-      gazeFeatureHistory = [];
-      lastFeatureHistoryTime = -1;
-      lastSmoothVideoTime = null;
-      lastVideoTime = -1;
-      lastAnalysisVideoTime = -1;
-    } else {
-      // Force a fresh detection immediately after resuming from pause.
-      lastAnalysisVideoTime = video.currentTime - 0.1;
+
+    if(video.ended || video.currentTime<.05){
+      resetPass();
+      if(video.ended)video.currentTime=0;
     }
-    if (gazeBaselines.every(value => !value)) {
-      calibrationSamples = [[], []];
-      calibrationStartTime = video.currentTime;
-    }
+    selecting=calibrationMode=false;
+    selectBtn.textContent="Выбрать лицо";
+    lastAnalysisVideoTime=-1;
     calibrateBtn.disabled = false;
     clearCalibrationBtn.disabled = false;
     await video.play();
     cancelAnimationFrame(rafId);
     lastVideoTime = -1;
-    // Start one serialized render loop. renderFrame schedules the next frame
-    // only after the current Face Mesh request has completed.
+    // Playback stays independent of the serialized inference queue.
     renderFrame();
     statusEl.textContent = landmarker
       ? "Идёт анализ видео… оценка направления по радужкам и повороту головы."
@@ -1037,7 +920,6 @@ playBtn.addEventListener("click", async () => {
     statusEl.textContent = "Не удалось запустить видео: " + (error?.message || "проверьте формат файла и разрешения браузера.");
   }
 });
-pauseBtn.addEventListener("click",()=>{video.pause();cancelAnimationFrame(rafId);statusEl.textContent="Воспроизведение приостановлено.";});
 
 downloadResultBtn.addEventListener("click", () => {
   if (!processedBlobUrl) return;
@@ -1053,6 +935,14 @@ exportBtn.addEventListener("click", async () => {
     statusEl.textContent = "Экспорт не поддерживается этим браузером. Попробуйте актуальный Chrome или Edge.";
     return;
   }
+
+  const busy=value=>{
+    exporting=value;
+    for(const el of [playBtn,pauseBtn,exportBtn,calibrateBtn,clearCalibrationBtn,selectBtn,timeline,speed,chooseVideoBtn,loadUrlBtn,fileInput])el.disabled=value;
+    if(!value)video.playbackRate=Number(speed.value);
+  };
+  busy(true);
+  pauseSource();
   // Export must never silently produce a video without analysis overlays.
   if (!landmarker) {
     try {
@@ -1061,6 +951,7 @@ exportBtn.addEventListener("click", async () => {
     } catch (modelError) {
       const detail = modelError?.stack || modelError?.message || String(modelError);
       diagnosticEl.textContent = "Не удалось подготовить Face Mesh для экспорта: " + detail;
+      busy(false);
       statusEl.textContent = "Экспорт остановлен: модель анализа не загрузилась.";
       return;
     }
@@ -1074,12 +965,16 @@ exportBtn.addEventListener("click", async () => {
   resultVideo.style.display = "none";
   canvas.style.display = "block";
   downloadResultBtn.style.display = "none";
-  const stream = canvas.captureStream(30);
+  let stream;
+  try { stream=canvas.captureStream(30); }
+  catch(e){busy(false);statusEl.textContent=e.message;return;}
   const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
     ? "video/webm;codecs=vp9"
     : (MediaRecorder.isTypeSupported("video/webm;codecs=vp8") ? "video/webm;codecs=vp8" : "video/webm");
 
+  let failed=false;
   const finishExport = () => {
+    video.removeEventListener("ended",finishExport);
     if (recorder && recorder.state !== "inactive") recorder.stop();
     stream.getTracks().forEach(track => track.stop());
     cancelAnimationFrame(rafId);
@@ -1092,11 +987,13 @@ exportBtn.addEventListener("click", async () => {
       if (event.data && event.data.size) recordedChunks.push(event.data);
     };
     recorder.onerror = event => {
+      failed=true;
       console.error("Ошибка записи:", event.error);
       statusEl.textContent = "Во время экспорта произошла ошибка записи.";
       finishExport();
     };
     recorder.onstop = () => {
+      if(failed || !recordedChunks.length){busy(false); statusEl.textContent="Запись не завершена.";return;}
       const blob = new Blob(recordedChunks, { type: mime });
       if (processedBlobUrl) URL.revokeObjectURL(processedBlobUrl);
       processedBlobUrl = URL.createObjectURL(blob);
@@ -1104,37 +1001,26 @@ exportBtn.addEventListener("click", async () => {
       resultVideo.style.display = "block";
       canvas.style.display = "none";
       downloadResultBtn.style.display = "inline-flex";
-      exporting = false;
+      busy(false);
       exportBtn.disabled = false;
       progressBar.style.width = "100%";
       progressText.textContent = `Готово · обработано кадров: ${frameCount}`;
-      statusEl.textContent = "Полная обработка завершена. Ниже — готовое видео с лазерами.";
+      statusEl.textContent = overlayFrames ? "Обработка завершена. Проверьте результат перед скачиванием." : "Внимание! В видео нет отметок взгляда. Проверьте выбор лица и видимость глаз.";
     };
 
-    video.pause();
-    trackingEpoch++;
-    video.currentTime = 0;
-    landmarker?.resetTracking?.();
-    await new Promise(resolve => {
-      if (video.readyState >= 2) resolve();
-      else video.addEventListener("loadeddata", resolve, { once: true });
-    });
-    frameCount = 0;
-    framesEl.textContent = "0";
-    calibrationSamples = [[], []];
-    gazeBaselines = [null, null];
-    smoothedGazes = [{x:0,y:0},{x:0,y:0}];
-    calibrationStartTime = 0;
-    lastVideoTime = -1;
-    lastAnalysisVideoTime = -1;
-    cachedFaceLandmarks = [];
-    faceTracks = [null, null];
-    gazeHistory=[[],[]];smoothedEyeOrigins=[null,null];lastSmoothVideoTime=null;
 
-    // Finish drawing the first frame before recording starts.
-    await renderFrame(false);
+    resetPass();
+    video.playbackRate=1;
+    if(video.currentTime!==0 || video.seeking){
+      await new Promise(resolve=>{
+        video.addEventListener("seeked",resolve,{once:true});
+        video.currentTime=0;
+      });
+    }
+    await analyze();
+    paint();
+    video.addEventListener("ended",finishExport,{once:true});
     recorder.start(250);
-    calibrationStartTime = video.currentTime;
     await video.play();
 
     const exportLoop = async () => {
@@ -1144,14 +1030,16 @@ exportBtn.addEventListener("click", async () => {
         finishExport();
         return;
       }
-      if (!video.paused) rafId = requestAnimationFrame(exportLoop);
+      if (exporting) rafId = requestAnimationFrame(exportLoop);
     };
     exportLoop();
   } catch (error) {
+    video.removeEventListener("ended",finishExport);
+    failed=true;
     console.error("Ошибка экспорта:", error);
     if (recorder && recorder.state !== "inactive") recorder.stop();
     stream.getTracks().forEach(track => track.stop());
-    exporting = false;
+    busy(false);
     exportBtn.disabled = false;
     statusEl.textContent = "Не удалось экспортировать видео. Попробуйте Chrome или Edge.";
   }
