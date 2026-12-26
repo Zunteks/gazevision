@@ -372,9 +372,11 @@ function eyeGaze(pts, irisIds, cornerA, cornerB, upperId, lowerId) {
   const minX = Math.min(a.x,b.x), maxX = Math.max(a.x,b.x);
   const minY = Math.min(up.y,low.y), maxY = Math.max(up.y,low.y);
   const width = maxX - minX, height = maxY - minY;
-  if (width < 0.012 || height < 0.0025) return null;
+  // Eye apertures can become extremely narrow in compressed/mobile video.
+  // Keep the iris estimate instead of discarding the whole gaze result.
+  if (width < 0.008 || height < 0.0007) return null;
   const nx = (cx - minX) / width, ny = (cy - minY) / height;
-  if (nx < -0.12 || nx > 1.12 || ny < -0.35 || ny > 1.35) return null;
+  if (nx < -0.35 || nx > 1.35 || ny < -0.75 || ny > 1.75) return null;
   return { x: Math.max(-1,Math.min(1,(nx-.5)*2)), y: Math.max(-1,Math.min(1,(ny-.5)*2)),
     center:{x:(a.x+b.x)/2,y:(up.y+low.y)/2} };
 }
@@ -601,21 +603,32 @@ async function renderFrame(scheduleNext = true) {
         faceEl.textContent = result.temporarilyTracked
           ? `Временно удерживается позиция: ${faces.length}`
           : `Обнаружено людей: ${faces.length}`;
-        if (p.length < 478) {
-          labels.push(`Человек ${faceIndex+1}: глаза не определены`);
-          return;
-        }
-        const left = eyeGaze(p,[468,469,470,471,472],33,133,159,145);
-        const right = eyeGaze(p,[473,474,475,476,477],362,263,386,374);
+        const headPose = estimateHeadPose(p);
+        const fallbackEye = (cornerA, cornerB, upperId, lowerId) => {
+          const a=p[cornerA], b=p[cornerB], up=p[upperId], low=p[lowerId];
+          if (!a || !b || !up || !low) return null;
+          return {
+            x: Math.max(-0.38,Math.min(0.38,headPose.x)),
+            y: Math.max(-0.38,Math.min(0.38,headPose.y)),
+            center:{x:(a.x+b.x)/2,y:(up.y+low.y)/2}
+          };
+        };
+        // If refined iris landmarks are absent or an eyelid hides the iris,
+        // draw a visible head-pose estimate from the eye locations instead
+        // of reporting a face with no laser at all.
+        const hasIris = p.length >= 478;
+        const left = (hasIris ? eyeGaze(p,[468,469,470,471,472],33,133,159,145) : null)
+          || fallbackEye(33,133,159,145);
+        const right = (hasIris ? eyeGaze(p,[473,474,475,476,477],362,263,386,374) : null)
+          || fallbackEye(362,263,386,374);
         if (!left || !right) {
-          labels.push(`Человек ${faceIndex+1}: глаза закрыты или не видны`);
+          labels.push(`Человек ${faceIndex+1}: положение глаз не определено`);
           return;
         }
         const o1={x:left.center.x*canvas.width,y:left.center.y*canvas.height};
         const o2={x:right.center.x*canvas.width,y:right.center.y*canvas.height};
         const rawX = (left.x + right.x) / 2;
         const rawY = (left.y + right.y) / 2;
-        const headPose = estimateHeadPose(p);
         const gazeFeatures = [left.x, left.y, right.x, right.y, headPose.x, headPose.y, 1];
         latestGazeFeatures = gazeFeatures;
         if (trackIndex === 0 && Math.abs(video.currentTime - lastFeatureHistoryTime) >= 0.045) {
@@ -686,7 +699,7 @@ async function renderFrame(scheduleNext = true) {
         }
         const horizontal = smooth.x < -DEAD_ZONE ? "влево" : smooth.x > DEAD_ZONE ? "вправо" : "по центру";
         const vertical = smooth.y < -DEAD_ZONE ? "вверх" : smooth.y > DEAD_ZONE ? "вниз" : "по центру";
-        labels.push(`Человек ${trackIndex+1}: ${baseline ? horizontal + " / " + vertical : "калибровка"}`);
+        labels.push(`Человек ${trackIndex+1}: ${!hasIris ? "приблизительно по положению головы" : (baseline ? horizontal + " / " + vertical : "калибровка")}`);
       });
       gazeEl.textContent = labels.join(" · ");
       statusEl.textContent = faces.length === 2
