@@ -78,6 +78,7 @@
         <button id="loadUrl" class="secondary">Загрузить по ссылке</button>
       </div>
       <div class="hint">Поддерживаются прямые ссылки на видеофайлы. Ссылки на страницы YouTube, соцсетей и других сайтов нельзя автоматически извлечь в браузере — подробности ниже.</div>
+      <button id="autoDuo" disabled>Автовзгляд · 2 человека</button>
       <button id="duo" class="secondary" disabled>Два человека</button>
       <button id="play" disabled>▶ Воспроизвести</button>
       <button id="pause" class="secondary" disabled>Ⅱ Пауза</button>
@@ -106,7 +107,7 @@
           <label>Радиус цели <input id="targetSize" type="range" min="8" max="70" value="25"></label>
         </div>
         <div class="hint" id="targetText"></div>
-        <div class="hint">LOCKS считает входы луча в отмеченную зону. Направление приблизительное. Счётчик FRAME идёт с частотой 25 кадров/с.</div>
+        <div class="hint">LOCKS считает совпадения направления с лицом или указанной зоной. Это оценка, а не подтверждение взгляда. Счётчик FRAME идёт с частотой 25 кадров/с.</div>
       </div>
     </div>
     <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">
@@ -253,7 +254,8 @@ async function initModelOnce() {
     crop.drawImage(snapshot,x,y,w,h,0,0,tw,th);
     await sendFrame(tile);
     return (latestResults.multiFaceLandmarks||[]).map(face=>face.map(p=>({
-      ...p,x:(x+p.x*w)/snapshot.width,y:(y+p.y*h)/snapshot.height
+      ...p,x:(x+p.x*w)/snapshot.width,y:(y+p.y*h)/snapshot.height,
+      z:Number.isFinite(p.z)?p.z*w/snapshot.width:undefined
     })));
   }
   landmarker = {
@@ -350,37 +352,75 @@ function pickFace(faces,point){
   return ranked[0];
 }
 
-// Measure iris displacement along the actual eye axis, in pixels, including head roll.
+// Use the eye axis rather than screen X/Y. Distances are in the same pixel
+// space for both portrait and landscape video. A closing eyelid cannot be
+// allowed to magnify vertical iris noise into a full-strength direction.
 function eye(p,a,b,upper,lower,iris,frameH=canvas.height){
   const px=i=>({x:p[i].x*canvas.width,y:p[i].y*frameH});
-  const A=px(a), B=px(b), U=px(upper), L=px(lower);
-  const width=Math.hypot(B.x-A.x,B.y-A.y);
-  if(width<4)return null;
+  const A=px(a), B=px(b), width=Math.hypot(B.x-A.x,B.y-A.y);
+  if(!Number.isFinite(width)||width<3.5)return null;
   const c=(B.x-A.x)/width,s=(B.y-A.y)/width;
-  const gap=(L.y-U.y)*c-(L.x-U.x)*s;
   const origin={x:(A.x+B.x)/2,y:(A.y+B.y)/2};
-  if(gap<width*.105)return {origin,closed:true};
+  const u=q=>(q.x-origin.x)*c+(q.y-origin.y)*s;
+  const v=q=>(q.y-origin.y)*c-(q.x-origin.x)*s;
+  const lids=[[upper,lower],...(a===33?[[160,144],[158,153]]:[[385,380],[387,373]])];
+  const gap=v(px(lower))-v(px(upper));
+  if(!(gap>width*.115))return {origin,closed:true};
   if(!p[iris])return {origin};
-  const I=px(iris);
-  const x=((I.x-A.x)*c+(I.y-A.y)*s)/width*2-1;
-  const y=((I.y-U.y)*c-(I.x-U.x)*s-gap/2)*2/Math.max(gap,width*.24);
-  if(!Number.isFinite(x+y)||Math.abs(x)>.95||Math.abs(y)>1.25)return {origin};
-  return {origin:I,x,y,weight:Math.min(1,gap/width*3)*width};
+  let I=px(iris);
+  if(p[iris+4]){
+    const ring=[1,2,3,4].map(j=>px(iris+j));
+    const diam=Math.max(...ring.map(u))-Math.min(...ring.map(u));
+    if(diam>0){
+      const center={x:ring.reduce((sum,q)=>sum+q.x,0)/4,y:ring.reduce((sum,q)=>sum+q.y,0)/4};
+      if(diam<.12*width||diam>.86*width||Math.hypot(center.x-I.x,center.y-I.y)>.13*width)return {origin};
+      I={x:.6*I.x+.4*center.x,y:.6*I.y+.4*center.y};
+    }
+  }
+  let total=0,mid=0;
+  for(const [top,bottom] of lids){
+    const U=px(top),L=px(bottom),opening=v(L)-v(U);
+    if(opening<gap*.42||opening>gap*1.6)continue;
+    const weight=1/(.12+Math.abs(u(I)-(u(U)+u(L))/2)/width);
+    total+=weight;mid+=weight*(v(U)+v(L))/2;
+  }
+  const x=2*u(I)/width,y=2*(v(I)-mid/total)/Math.max(gap,.55*width);
+  if(!Number.isFinite(x+y)||Math.abs(x)>.85||Math.abs(y)>.94)return {origin};
+  const pixels=width*(video.videoWidth||canvas.width)/canvas.width;
+  if(pixels<6)return {origin};
+  return {origin:I,x,y,weight:width*clamp((gap/width-.095)*5,.12,1),pixels};
 }
-function estimateHeadPose(pts) {
-  // Приближённая ориентация головы по ключевым точкам Face Mesh.
-  // Это не полноценная 3D-реконструкция, но помогает не терять направление,
-  // когда человек поворачивает или наклоняет голову.
-  const left = pts[234], right = pts[454], nose = pts[1];
-  const forehead = pts[10], chin = pts[152];
-  const faceWidth = Math.max(0.0001, Math.abs(right.x - left.x));
-  const faceHeight = Math.max(0.0001, Math.abs(chin.y - forehead.y));
-  const faceCenterX = (left.x + right.x) / 2;
-  const faceCenterY = (forehead.y + chin.y) / 2;
-  return {
-    x: (nose.x - faceCenterX) / faceWidth,
-    y: (nose.y - faceCenterY) / faceHeight
-  };
+function estimateHeadPose(p,H=canvas.height){
+  const W=canvas.width;
+  const x=(p[1].x-(p[234].x+p[454].x)/2)/Math.max(.001,Math.abs(p[454].x-p[234].x));
+  const y=(p[1].y-(p[10].y+p[152].y)/2)/Math.max(.001,Math.abs(p[152].y-p[10].y));
+  const fallback={x:clamp(x,-.45,.45),y:clamp(y,-.45,.45)};
+  // Estimate the direction of the face normal from the two cheekbones,
+  // outer eye corners and the forehead-to-chin axis. Mesh Z is in width units.
+  const axis=(i,j)=>[(p[j].x-p[i].x)*W,(p[j].y-p[i].y)*H,(p[j].z-p[i].z)*W];
+  const normalize=a=>{const n=Math.hypot(...a);return a.map(v=>v/n);};
+  const cheek=normalize(axis(234,454)),eyeAxis=normalize(axis(33,263));
+  const [a,b,c]=normalize(cheek.map((v,i)=>v+eyeAxis[i]));
+  const [d,e,f]=normalize(axis(10,152));
+  const normal=normalize([c*e-b*f,a*f-c*d,a*e-b*d]);
+  if(!normal.every(Number.isFinite)||normal[2]<.25)return fallback;
+  return {x:.74*normal[0]+.26*fallback.x,y:.8*normal[1]+.2*fallback.y};
+}
+function gazeReading(p,H){
+  const pair=[eye(p,33,133,159,145,468,H),eye(p,362,263,386,374,473,H)];
+  const visible=pair.filter(e=>e&&!e.closed);
+  const good=visible.filter(e=>e.weight);
+  const head=estimateHeadPose(p,H);
+  const disagree=good.length===2&&(Math.abs(good[0].x-good[1].x)>.36||Math.abs(good[0].y-good[1].y)>.38);
+  if(disagree)good.length=0;
+  const angle=Math.atan2((p[263].y-p[33].y)*H,(p[263].x-p[33].x)*canvas.width);
+  const mean=k=>good.length?good.reduce((s,e)=>s+e[k]*e.weight,0)/good.reduce((s,e)=>s+e.weight,0):0;
+  const x=mean("x"),y=mean("y");
+  const gain=good.length ? .48:1;
+  const dir={x:x*Math.cos(angle)-y*Math.sin(angle)+head.x*gain,
+             y:x*Math.sin(angle)+y*Math.cos(angle)+head.y*gain};
+  const quality=good.length?clamp(mean("pixels")/18,.4,1)*(good.length===2?1:.65):0;
+  return {visible,good,head,dir,quality,disagree};
 }
 function solveLinearSystem(matrix, vector) {
   const a = matrix.map((row, i) => [...row, vector[i]]), n = vector.length;
@@ -576,46 +616,40 @@ function measure(p,t){
     return null;
   }
   faceEl.textContent="Лицо в кадре";
-  const pair=[eye(p,33,133,159,145,468),eye(p,362,263,386,374,473)];
-  const visible=pair.filter(e=>e && !e.closed);
-  const good=visible.filter(e=>e.weight);
+  const {visible,good,head,dir,disagree,quality}=gazeReading(p,canvas.height);
   if(!visible.length){
     gazeEl.textContent="Глаза закрыты или слишком малы";
     gazeFeatureHistory=[];
     return null;
   }
-  const head=estimateHeadPose(p);
-  const disagree=good.length===2 && (Math.abs(good[0].x-good[1].x)>.45 || Math.abs(good[0].y-good[1].y)>.6);
-  if(disagree)good.length=0;
   if(good.length===2){
     const [a,b]=good;
     latestGazeFeatures=[a.x,a.y,b.x,b.y,head.x,head.y,1];
     gazeFeatureHistory=gazeFeatureHistory.filter(v=>t>v.time && t-v.time<.2);
     gazeFeatureHistory.push({features:latestGazeFeatures,time:t});
   }else gazeFeatureHistory=[];
-  const mean=k=>good.reduce((s,e)=>s+e[k]*e.weight,0)/good.reduce((s,e)=>s+e.weight,0);
-  const angle=Math.atan2((p[263].y-p[33].y)*canvas.height,(p[263].x-p[33].x)*canvas.width);
-  const x=good.length?mean("x"):0,y=good.length?mean("y"):0;
-  const gain=good.length ? .35:1;
-  const dir={x:x*Math.cos(angle)-y*Math.sin(angle)+head.x*gain,
-             y:x*Math.sin(angle)+y*Math.cos(angle)+head.y*gain};
+  if(disagree){
+    gazeEl.textContent="Направления глаз расходятся";
+    return null;
+  }
+  if(!good.length || Math.hypot(dir.x,dir.y)<.105+(1-quality)*.045)dir.x=dir.y=0;
   const target=predictCalibratedPoint(latestGazeFeatures);
   if(overlay && overlay.count===good.length && t>overlay.t && t-overlay.t<.25){
     const jump=Math.hypot(dir.x-overlay.dir.x,dir.y-overlay.dir.y);
-    const alpha=1-Math.exp(-(t-overlay.t)/(jump>.16 ? .04:.115));
+    const alpha=1-Math.exp(-(t-overlay.t)/(jump>.18 ? .075:.16));
     for(const k of ["x","y"]){
       dir[k]=overlay.dir[k]+alpha*(dir[k]-overlay.dir[k]);
       if(target && overlay.target)target[k]=overlay.target[k]+alpha*(target[k]-overlay.target[k]);
     }
   }
-  const mode=["По голове · грубо","Одна радужка","Обе радужки"][good.length];
+  const mode=["Радужки не видны","Одна радужка","Обе радужки"][good.length];
   const center=Math.hypot(dir.x,dir.y)<DEAD_ZONE;
   const label=Math.abs(dir.x)>Math.abs(dir.y)?(dir.x<0?"влево":"вправо"):(dir.y<0?"вверх":"вниз");
-  gazeEl.textContent=mode+" · "+(target?"по калибровке":center?"прямо · кольца":label);
-  if(!exporting && !selecting && !calibrationMode)statusEl.textContent=target?"Точка показывает оценку взгляда по калибровке.":"Розовый луч — оценка по глазам. Жёлтый — по голове. Кольца означают взгляд примерно прямо.";
+  gazeEl.textContent=!good.length?mode:mode+" · "+(target?"по калибровке":center?"прямо · кольца":label);
+  if(!exporting && !selecting && !calibrationMode)statusEl.textContent=target?"Точка показывает оценку взгляда по калибровке.":"Розовый луч показывает оценку направления. Кольца означают взгляд прямо или недостаток данных.";
   return {t,dir,target,count:good.length,origins:visible.map(e=>e.origin)};
 }
-const duoButton=document.getElementById("duo"), duoTools=document.getElementById("duoTools"),
+const autoDuo=document.getElementById("autoDuo"),duoButton=document.getElementById("duo"), duoTools=document.getElementById("duoTools"),
       scanButton=document.getElementById("prepareDuo"), markButton=document.getElementById("markDuo"),
       duoHint=document.getElementById("duoHint");
 let duo=false, preparing=false, stopScan=false, marking=false, marks=[], samples=[], firstTime=0;
@@ -670,7 +704,7 @@ function corrected(t){
   });
 }
 const colors=["#ffdb42","#44f5ee"];
-const sampleRate=8;
+const sampleRate=10;
 function sizeStage(){
   if(!video.videoWidth)return;
   if(duo){
@@ -685,6 +719,7 @@ function sizeStage(){
 function duoControls(){
   syncTarget();
   duoButton.textContent=duo?"Один человек":"Два человека";
+  autoDuo.hidden=duo;autoDuo.disabled=exporting||preparing||duoButton.disabled;
   duoTools.hidden=!duo;
   for(const el of [calibrateBtn,clearCalibrationBtn,selectBtn,calibrationHelp,document.getElementById("soloNote")])el.hidden=duo;
   if(duo){
@@ -766,26 +801,101 @@ function assignFaces(faces,tracks,points){
   }
   return slots;
 }
-function readSubject(item,previous){
+function readSubject(item){
   if(!item)return null;
   const {p,b}=item;
-  const eyes=[eye(p,33,133,159,145,468,mainH),eye(p,362,263,386,374,473,mainH)].filter(e=>e&&!e.closed);
-  const good=eyes.filter(e=>e.weight);
-  if(good.length===2 && (Math.abs(good[0].x-good[1].x)>.45||Math.abs(good[0].y-good[1].y)>.6))good.length=0;
-  const head=estimateHeadPose(p);
-  const angle=Math.atan2((p[263].y-p[33].y)*mainH,(p[263].x-p[33].x)*canvas.width);
-  const mean=k=>good.length?good.reduce((s,e)=>s+e[k]*e.weight,0)/good.reduce((s,e)=>s+e.weight,0):0;
-  const x=mean("x"),y=mean("y"),gain=good.length ? .35:1;
-  let dx=x*Math.cos(angle)-y*Math.sin(angle)+head.x*gain,dy=x*Math.sin(angle)+y*Math.cos(angle)+head.y*gain;
-  if(previous && previous.n===good.length && previous.eyes.length){
-    const alpha=Math.hypot(previous.dx-dx,previous.dy-dy)>.19 ? .82:.48;
-    dx=previous.dx+(dx-previous.dx)*alpha;dy=previous.dy+(dy-previous.dy)*alpha;
+  const {visible,good,dir,quality}=gazeReading(p,mainH);
+  return {b,eyes:visible.map(e=>e.origin),n:good.length,quality,dx:dir.x,dy:dir.y};
+}
+const medianValue=a=>a.slice().sort((x,y)=>x-y)[Math.floor(a.length/2)];
+// Offline analysis can look both ways in time. Keep real gaze shifts, but
+// remove isolated spikes and avoid displaying a long ray near the camera axis.
+function stabilize(rows,k){
+  const raw=rows.map(row=>row[k]);
+  const valid=i=>raw[i]?.n>0&&raw[i].eyes.length;
+  const contiguous=(i,j)=>valid(j)&&Math.abs(rows[i].time-rows[j].time)<.27&&
+    distance(raw[i].b,raw[j].b)<.58;
+  const filtered=raw.map((v,i)=>{
+    if(!v||!valid(i))return null;
+    const out={...v,eyes:v.eyes.map(o=>({...o}))};
+    if(contiguous(i,i-1)&&contiguous(i,i+1)){
+      const a=raw[i-1],b=raw[i+1];
+      for(const field of ["dx","dy"])out[field]=medianValue([a[field],v[field],b[field]]);
+      if(a.eyes.length===v.eyes.length && b.eyes.length===v.eyes.length){
+        for(const [j,o] of out.eyes.entries())for(const key of ["x","y"]){
+          const m=medianValue([a.eyes[j][key],o[key],b.eyes[j][key]]);
+          if(Math.abs(m-o[key])<v.b.w*480*.16)o[key]=.25*o[key]+.75*m;
+        }
+      }
+    }
+    return out;
+  });
+  for(let i=0;i<rows.length;i++){
+    const v=filtered[i];
+    if(!v){
+      if(raw[i])rows[i][k]={...raw[i],dx:0,dy:0,uncertain:true};
+      continue;
+    }
+    let sx=0,sy=0,weight=0;
+    for(let j=Math.max(i-2,0);j<=Math.min(i+2,rows.length-1);j++){
+      const q=filtered[j];
+      if(!q||!contiguous(i,j)||(Math.abs(i-j)===2&&!filtered[(i+j)/2]))continue;
+      const dt=Math.abs(rows[i].time-rows[j].time);
+      const delta=Math.hypot(q.dx-v.dx,q.dy-v.dy);
+      const w=q.quality*Math.exp(-dt*dt/.045-delta*delta/.025);
+      sx+=q.dx*w;sy+=q.dy*w;weight+=w;
+    }
+    let dx=sx/weight,dy=sy/weight;
+    const prev=rows[i-1]?.[k],linked=prev&&contiguous(i,i-1)&&!prev.uncertain;
+    const movement=linked?Math.hypot(dx-prev.dx,dy-prev.dy):Infinity;
+    if(linked&&movement<.095){
+      const gain=movement<.032 ? .08:.36;
+      dx=prev.dx+(dx-prev.dx)*gain;dy=prev.dy+(dy-prev.dy)*gain;
+    }
+    const threshold=(linked&&!prev.center ? .076:.117)+(1-v.quality)*.075;
+    const center=Math.hypot(dx,dy)<threshold;
+    const uncertain=!contiguous(i,i-1)&&!contiguous(i,i+1);
+    rows[i][k]={...v,dx:center||uncertain?0:dx,dy:center||uncertain?0:dy,center,uncertain};
   }
-  return {b,eyes:eyes.map(e=>e.origin),n:good.length,dx,dy};
+}
+// Find a visible face along a measured direction. No object is assumed when
+// the cone misses, the eyes disagree or two candidates are equally plausible.
+function findFocus(v,faces){
+  if(!v||!v.n||v.center||v.uncertain||v.quality<.42||!v.eyes.length)return null;
+  const x=v.eyes.reduce((s,o)=>s+o.x,0)/v.eyes.length;
+  const y=v.eyes.reduce((s,o)=>s+o.y,0)/v.eyes.length;
+  const mag=Math.hypot(v.dx,v.dy);
+  if(mag<.1)return null;
+  const options=[];
+  for(const b of faces){
+    if(distance(b,v.b)<.8||b.w<v.b.w*.32)continue;
+    const dx=b.x*480-x,dy=(b.y-.1*b.h)*mainH-y,d=Math.hypot(dx,dy);
+    if(d<15||(dx*v.dx+dy*v.dy)<=0)continue;
+    const miss=Math.abs(dx*v.dy-dy*v.dx)/mag;
+    if(miss>Math.min(d*.21,480*b.w*.46+3))continue;
+    options.push({x:b.x,y:b.y-.1*b.h,w:b.w,h:b.h,score:miss/d});
+  }
+  options.sort((a,b)=>a.score-b.score);
+  if(options[1]&&options[1].score-options[0].score<.055)return null;
+  return options[0]||null;
+}
+function finishTracking(rows){
+  for(const k of [0,1]){
+    stabilize(rows,k);
+    const candidates=rows.map(row=>findFocus(row[k],row.faces||[]));
+    for(let i=0;i<rows.length;i++){
+      const item=rows[i][k],focus=candidates[i];
+      if(!focus)continue;
+      const same=j=>candidates[j]&&Math.abs(rows[i].time-rows[j].time)<.25&&
+        distance(focus,candidates[j])<.52;
+      if(same(i-1)||same(i+1))item.focus=focus;
+    }
+  }
+  for(const row of rows)delete row.faces;
 }
 function sampleAt(t){
   if(!preparing && keys.length){const manual=corrected(t);if(manual)return manual;}
-  if(t<firstTime||!samples.length)return [null,null];
+  if(t+.0001<firstTime||!samples.length)return [null,null];
   let i=0,hi=samples.length;
   while(i+1<hi){
     const mid=(i+hi)>>1;
@@ -798,10 +908,14 @@ function sampleAt(t){
   const lerp=(x,y)=>x+(y-x)*f;
   return a.map((v,k)=>{
     const u=b[k];
-    if(!u||!v||v.n!==u.n||u.eyes.length!==v.eyes.length)return f<.5?v:u;
+    if(!u||!v||v.n!==u.n||u.eyes.length!==v.eyes.length||v.uncertain||u.uncertain||v.center!==u.center)return f<.5?v:u;
+    // Do not sweep the laser across the scene between opposite directions.
+    if(v.dx*u.dx+v.dy*u.dy<0)return f<.5?v:u;
     const rect={};
     for(const key of ["x","y","w","h"])rect[key]=lerp(v.b[key],u.b[key]);
-    return {b:rect,n:v.n,dx:lerp(v.dx,u.dx),dy:lerp(v.dy,u.dy),eyes:v.eyes.map((o,j)=>({x:lerp(o.x,u.eyes[j].x),y:lerp(o.y,u.eyes[j].y)}))};
+    let focus=f<.5?v.focus:u.focus;
+    if(v.focus&&u.focus&&distance(u.focus,v.focus)<.6)focus={...focus,x:lerp(v.focus.x,u.focus.x),y:lerp(v.focus.y,u.focus.y)};
+    return {b:rect,n:v.n,quality:lerp(v.quality,u.quality),focus,center:v.center,dx:lerp(v.dx,u.dx),dy:lerp(v.dy,u.dy),eyes:v.eyes.map((o,j)=>({x:lerp(o.x,u.eyes[j].x),y:lerp(o.y,u.eyes[j].y)}))};
   });
 }
 function seekSample(t){
@@ -816,6 +930,16 @@ function seekSample(t){
     video.addEventListener("seeked",ok);video.currentTime=t;
   });
 }
+autoDuo.onclick=async()=>{
+  if(duo||preparing||exporting||video.readyState<2)return;
+  duoButton.onclick();
+  if(!samples.length&&!keys.length)await scanButton.onclick();
+  if(keys.length){
+    statusEl.textContent="Для этого видео сохранены ваши ручные лучи. Их можно воспроизвести или отменить по одному.";
+    return;
+  }
+  if(samples.some(row=>row.some(v=>v?.n&&!v.uncertain))&&!preparing&&!exporting&&duo)playBtn.click();
+};
 scanButton.onclick=async()=>{
   if(preparing){stopScan=true;return;}
   if(marking||!Number.isFinite(video.duration)||video.duration<=firstTime){
@@ -824,7 +948,7 @@ scanButton.onclick=async()=>{
   downloadResultBtn.style.display="none";
   pauseSource();trackingEpoch++;preparing=true;stopScan=false;samples=[];
   invalidate();
-  const controls=[...targetControls,fitMode,duoButton,markButton,correctBtn,undoBtn,playBtn,pauseBtn,exportBtn,timeline,speed,fileInput,chooseVideoBtn,loadUrlBtn];
+  const controls=[...targetControls,fitMode,autoDuo,duoButton,markButton,correctBtn,undoBtn,playBtn,pauseBtn,exportBtn,timeline,speed,fileInput,chooseVideoBtn,loadUrlBtn];
   controls.forEach(el=>el.disabled=true);duoControls();
   const tracks=[null,null];
   let seen=[0,0];
@@ -848,12 +972,12 @@ scanButton.onclick=async()=>{
       const faces=await landmarker.pairFrame(video,tracks,marks);
       const assigned=assignFaces(faces,tracks,marks);
       const row=assigned.map((item,k)=>{
-        const previous=samples.at(-1)?.[k];
+
         if(item){tracks[k]=item.b;seen[k]++;}
-        const subject=readSubject(item,previous);
+        const subject=readSubject(item);
         return subject;
       });
-      row.time=t;samples.push(row);
+      row.faces=faces.map(boxFor);row.time=t;samples.push(row);
       const elapsed=performance.now()-begin;
       const pct=Math.min(100,Math.round((t-firstTime)/(video.duration-firstTime)*100));
       framesEl.textContent=String(samples.length);timeline.value=t;clock.textContent=t.toFixed(2)+" с";
@@ -861,7 +985,7 @@ scanButton.onclick=async()=>{
       if(samples.length%2===1)paintDuo(video.currentTime);
       if(stopScan||video.ended||video.duration-t<.02)break;
       // Decode forward; adapt the analysis speed to measured inference latency.
-      const rate=clamp(110/Math.max(1,elapsed),.35,1.75);
+      const rate=clamp(85/Math.max(1,elapsed),.25,1.5);
       if(samples.length===1 || Math.abs(rate-video.playbackRate)>.25)
         video.playbackRate=samples.length===1?Math.min(1,rate):.6*video.playbackRate+.4*rate;
       if(samples.length===1)await video.play();
@@ -869,11 +993,15 @@ scanButton.onclick=async()=>{
       deadline=performance.now()+12000;
     }
     video.pause();
+    if(!stopScan)finishTracking(samples);
     const total=Math.max(1,samples.length);
     progressBar.style.width="100%";progressText.textContent="Измерений · "+samples.length;
     if(stopScan){progressText.textContent="Расчёт остановлен";samples=[];statusEl.textContent="Расчёт остановлен.";}
     else if(!seen.some(Boolean)){samples=[];statusEl.textContent="Пара не найдена. Укажите оба лица вручную на кадре, где они хорошо видны.";}
-    else statusEl.textContent="Готово. Лицо 01 найдено на "+Math.round(100*seen[0]/total)+"% кадров анализа, лицо 02 — на "+Math.round(100*seen[1]/total)+"%. Нажмите «Воспроизвести».";
+    else {
+      const coverage=[0,1].map(k=>Math.round(100*samples.filter(r=>r[k]?.n&&!r[k].uncertain).length/total));
+      statusEl.textContent="Кадры с данными о глазах: "+coverage[0]+"% и "+coverage[1]+"%. "+(coverage.some(Boolean)?"Нажмите «Воспроизвести».":"Нужен более крупный план глаз или более чёткий ролик.");
+    }
     await seekSample(Math.max(firstTime,Math.min(.01,video.duration/2)));
   }catch(e){samples=[];statusEl.textContent="Расчёт прерван. "+e.message;}
   finally{
@@ -910,7 +1038,7 @@ function syncTarget(){
   colorMode.disabled=exporting||preparing;
   targetText.textContent=placing?"Коснитесь центра объекта в основном кадре.":targetKeys.length?
     "Положений цели: "+targetKeys.length+". Для движущегося объекта перемотайте видео и укажите следующую позицию. Пунктир виден только на паузе.":
-    "Отметьте объект для подсчёта попаданий. Без цели счётчики LOCKS остаются на нуле.";
+    "Без разметки программа ищет лица по направлению взгляда. Для другого объекта можно указать цель.";
 }
 targetBtn.onclick=()=>{
   pauseSource();placing=!placing;duoControls();paint();
@@ -948,7 +1076,7 @@ function targetAt(t,r){
   return {x,y,radius:Number(targetSize.value)||25};
 }
 function project(v,r,target){
-  if(!v?.eyes.length)return null;
+  if(!v?.eyes.length||v.uncertain||(!v.manual&&!v.n))return null;
   const eyes=v.eyes.map(o=>({x:r.x+r.w*o.x/480,y:r.y+r.h*o.y/mainH}));
   const x=eyes.reduce((s,o)=>s+o.x,0)/eyes.length, y=eyes.reduce((s,o)=>s+o.y,0)/eyes.length;
   if(x<0||x>480||y<107||y>531)return null;
@@ -956,10 +1084,17 @@ function project(v,r,target){
   if(mag<.075)return {eyes,x,y,center:true,away:true,hit:false};
   const dx=v.dx/mag,dy=v.dy/mag;
   const edge=(p,d,a,b)=>d>0?(b-p)/d:d<0?(a-p)/d:Infinity;
-  let length=Math.max(0,Math.min(v.manual?mag*r.w/480:305,
+  const reach=v.manual?mag*r.w/480:clamp(72+mag*560,115,305);
+  let length=Math.max(0,Math.min(reach,
     edge(x,dx,Math.max(0,r.x)+5,Math.min(480,r.x+r.w)-5),
     edge(y,dy,Math.max(107,r.y)+5,Math.min(531,r.y+r.h)-5)));
   let hit=false,away=Math.abs(dy)>.66;
+  if(!target&&!targetKeys.length&&v.focus&&!v.manual){
+    const tx=r.x+r.w*v.focus.x,ty=r.y+r.h*v.focus.y;
+    if(tx>=0&&tx<=480&&ty>=107&&ty<=531){
+      return {eyes,x,y,tx,ty,hit:true,away:false,automatic:true};
+    }
+  }
   if(target){
     const a=target.x-x,b=target.y-y,along=a*dx+b*dy;
     const d=clamp(along,0,length);
@@ -990,8 +1125,9 @@ function stateAt(t,view){
   const time=frame/FPS;
   const empty=editing||marking||placing;
   const data=empty?{row:[null,null],rays:[null,null],target:targetAt(t,view)}:classify(time,view);
+  if(preparing)data.rays=[null,null];
   let flags=data.rays.map(ray=>({hit:false,count:0,tone:Number(!!ray?.away),since:0}));
-  if(!empty && !preparing && targetKeys.length && (keys.length||samples.length)){
+  if(!empty && !preparing && (samples.length||targetKeys.length&&keys.length)){
     while(events.length<=frame){
       const index=events.length;
       advanceEvents(index,view,index===frame?data:classify(index/FPS,view));
@@ -1075,7 +1211,7 @@ function paintDuo(t=video.currentTime){
     const {hit,count,since}=flags[k],ray=rays[k],away=!!ray?.away;
     const x=20+k*225,y=592,w=216,h=161,c=hit?red:away?aqua:gold;
     const state=hit?"TARGET LOCKED":!ray?"SEARCHING":away?"LOOKING AWAY":"TRACKING";
-    labels.push(!v?"Поиск":!ray?"Глаза скрыты":v.manual?"Вручную":!v.n?"По голове":v.n===1?"Один глаз":"Оба глаза");
+    labels.push(!v?"Поиск":preparing?"Анализ":!ray?"Нет надёжных данных":v.manual?"Вручную":ray.automatic?"Возможно, на лицо":ray.center?"Прямо":v.n===1?"Один глаз":"Оба глаза");
     label((names[k].value?.trim()||("FACE 0"+(k+1))).toUpperCase(),x+1,569,white,19,"left",true,138);
     label("LOCKS "+pad(count),x+w-3,569,c,13,"right",false,72);
     ctx.fillStyle="#102426";ctx.fillRect(x,y,w,h);
@@ -1412,7 +1548,7 @@ async function prepareVideoSource(source, label, isRemote=false) {
     timeline.max=Number.isFinite(video.duration)?video.duration:0;
     timeline.disabled=!(Number(timeline.max)>0);
     selectBtn.disabled=false;
-    duoButton.disabled=false;
+    autoDuo.disabled=duoButton.disabled=false;
     timeline.value=video.currentTime;clock.textContent=video.currentTime.toFixed(2)+" с";
     video.playbackRate=Number(speed.value);
 
@@ -1516,7 +1652,7 @@ playBtn.addEventListener("click", async () => {
     lastVideoTime = -1;
     // Playback stays independent of the serialized inference queue.
     renderFrame();
-    statusEl.textContent = duo?"Просмотр готового анализа двух лиц.":landmarker
+    statusEl.textContent = duo?(keys.length?"Просмотр с ручными отметками.":"Автовзгляд. Луч появляется, когда направление можно оценить по глазам."):landmarker
       ? "Идёт анализ видео… оценка направления по радужкам и повороту головы."
       : "Видео воспроизводится. Подключаем анализ лица в фоне…";
   } catch (error) {
@@ -1623,7 +1759,7 @@ exportBtn.addEventListener("click", async () => {
   const oldText=exportBtn.textContent;
   const busy=value=>{
     exporting=value;
-    for(const el of [...names,...targetControls,fitMode,duoButton,markButton,scanButton,correctBtn,undoBtn,playBtn,pauseBtn,exportBtn,calibrateBtn,clearCalibrationBtn,selectBtn,timeline,speed,chooseVideoBtn,loadUrlBtn,fileInput])el.disabled=value;
+    for(const el of [...names,...targetControls,fitMode,autoDuo,duoButton,markButton,scanButton,correctBtn,undoBtn,playBtn,pauseBtn,exportBtn,calibrateBtn,clearCalibrationBtn,selectBtn,timeline,speed,chooseVideoBtn,loadUrlBtn,fileInput])el.disabled=value;
     if(!value){exportBtn.textContent=oldText;video.playbackRate=Number(speed.value);if(duo)duoControls();}
   };
   busy(true);
