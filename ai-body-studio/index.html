@@ -44,7 +44,7 @@ footer{text-align:center;color:#8a94a1;font-size:12px;padding:24px}
 <button class="swatch" style="background:#242629" data-color="#242629" aria-label="Чёрный" aria-pressed="false"></button>
 </div></div>
 <label class="check"><input id="consent" type="checkbox"> Я подтверждаю, что имею право использовать это изображение и согласие изображённого человека на обработку.</label>
-<button id="process" style="width:100%" disabled>Подготовить примерку</button>
+<button id="process" style="width:100%" type="button">Подготовить примерку</button>
 <div id="status" role="status">Сначала загрузите фотографию.</div>
 <div class="notice">Это первая версия интерфейса. Подключение ИИ-модели виртуальной примерки будет следующим этапом. Сейчас кнопка проверяет готовность проекта и не изменяет тело или одежду на фото.</div>
 <div class="result" id="result"><h3>Предпросмотр</h3><img id="resultImage" alt="Загруженное фото"></div>
@@ -52,10 +52,10 @@ footer{text-align:center;color:#8a94a1;font-size:12px;padding:24px}
 <script>
 const input=document.getElementById('photo'), preview=document.getElementById('preview'), drop=document.getElementById('drop'), processBtn=document.getElementById('process'), consent=document.getElementById('consent'), status=document.getElementById('status');
 let imageUrl=null, chosenColor='#263c59';
-function refresh(){processBtn.disabled=!(imageUrl&&consent.checked)}
+function refresh(){processBtn.disabled=false}
 input.addEventListener('change',()=>{const f=input.files&&input.files[0];if(!f)return;if(!f.type.startsWith('image/')){status.textContent='Выберите файл изображения.';return}if(imageUrl)URL.revokeObjectURL(imageUrl);imageUrl=URL.createObjectURL(f);preview.src=imageUrl;drop.classList.add('has-image');document.getElementById('result').style.display='none';status.textContent='Фото загружено. Подтвердите право на его использование.';refresh()});
 document.getElementById('remove').addEventListener('click',()=>{if(imageUrl)URL.revokeObjectURL(imageUrl);imageUrl=null;input.value='';preview.removeAttribute('src');drop.classList.remove('has-image');document.getElementById('result').style.display='none';status.textContent='Сначала загрузите фотографию.';refresh()});
 consent.addEventListener('change',refresh);
 document.querySelectorAll('.swatch').forEach(b=>b.addEventListener('click',()=>{chosenColor=b.dataset.color;document.querySelectorAll('.swatch').forEach(x=>x.setAttribute('aria-pressed',String(x===b)))}));
-processBtn.addEventListener('click',()=>{if(!imageUrl||!consent.checked)return;document.getElementById('resultImage').src=imageUrl;document.getElementById('result').style.display='block';status.textContent='Интерфейс готов. Для настоящей примерки нужно подключить ИИ-модель.'});
+processBtn.addEventListener('click',()=>{if(!imageUrl){status.textContent='Сначала загрузите фотографию кнопкой «Выбрать фото».';document.getElementById('photo').focus();return}if(!consent.checked){status.textContent='Поставьте галочку согласия под параметрами примерки.';consent.focus();return}const resultImage=document.getElementById('resultImage');resultImage.src=imageUrl;document.getElementById('result').style.display='block';status.textContent='Фото готово к примерке. Сейчас доступен только предпросмотр: ИИ-модель ещё не подключена.';document.getElementById('result').scrollIntoView({behavior:'smooth',block:'nearest'});});
 </script></body></html>
