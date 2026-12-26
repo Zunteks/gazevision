@@ -78,6 +78,8 @@
       <div class="controls">
         <button id="markDuo" class="secondary">Указать двух людей</button>
         <button id="prepareDuo">Рассчитать взгляд</button>
+        <button id="correct" class="secondary">Задать лучи вручную</button>
+        <button id="undo" class="secondary" hidden>Отменить правку</button>
         <div class="hint" id="duoHint"></div>
         <div class="hint">Оценка по глазам или по голове. Кольца означают взгляд примерно прямо. При перекрытии лиц возможны ошибки.</div>
       </div>
@@ -593,6 +595,53 @@ const duoButton=document.getElementById("duo"), duoTools=document.getElementById
       duoHint=document.getElementById("duoHint");
 let duo=false, preparing=false, stopScan=false, marking=false, marks=[], samples=[], firstTime=0;
 let mainH=0, topH=0;
+const correctBtn=document.getElementById("correct"),undoBtn=document.getElementById("undo");
+let keys=[],editing=null;
+function manualHint(){
+  const hints=["Коснитесь точки между глазами первого человека.","Укажите, куда направить золотой луч.","Коснитесь точки между глазами второго человека.","Укажите, куда направить бирюзовый луч."];
+  duoHint.textContent=editing?hints[editing.length]:keys.length?"Ручных отметок — "+keys.length+". Перемотайте и задайте следующую. Между отметками лучи движутся плавно. За их пределами правка действует 0,25 с.":"Можно рассчитать взгляд или задать лучи вручную.";
+}
+function syncEdit(){
+  timeline.disabled=!!editing||marking;
+  correctBtn.textContent=editing?"Отменить разметку":"Задать лучи вручную";
+  markButton.disabled=!!editing;
+  undoBtn.hidden=!keys.length||!!editing;
+  manualHint();duoControls();paint();
+}
+correctBtn.onclick=()=>{
+  pauseSource();
+  if(video.seeking)return;
+  editing=editing?null:[];
+  syncEdit();
+};
+undoBtn.onclick=()=>{keys.pop();syncEdit();};
+function addKeyPoint(x,y){
+  if(y<0||y>1)return;
+  editing.push({x,y});
+  if(editing.length===4){
+    keys.push({time:video.currentTime,points:editing});
+    editing=null;
+    downloadResultBtn.style.display="none";
+    statusEl.textContent="Ручная разметка сохранена в памяти для просмотра и экспорта.";
+  }
+  syncEdit();
+}
+function corrected(t){
+  let a=null,b=null;
+  for(const key of keys){
+    if(key.time<=t && (!a||key.time>=a.time))a=key;
+    if(key.time>=t && (!b||key.time<=b.time))b=key;
+  }
+  if(!a && (!b||b.time-t>.25) || !b && (!a||t-a.time>.25))return null;
+  a=a||b;b=b||a;
+  const f=(t-a.time)/(b.time-a.time||1);
+  const pts=a.points.map((v,i)=>({x:v.x+(b.points[i].x-v.x)*f,y:v.y+(b.points[i].y-v.y)*f}));
+  return [0,2].map(i=>{
+    const o=pts[i],target=pts[i+1],h=Math.min(.5,.30*canvas.width/mainH);
+    return {manual:true,b:{x:o.x,y:o.y+.08*h,w:h*mainH/canvas.width*.8,h},
+      eyes:[{x:o.x*canvas.width,y:o.y*mainH}],n:0,dx:(target.x-o.x)*canvas.width,dy:(target.y-o.y)*mainH};
+  });
+}
 const colors=["#ffdb42","#44f5ee"];
 const sampleRate=10;
 function sizeStage(){
@@ -608,20 +657,24 @@ function duoControls(){
   duoTools.hidden=!duo;
   for(const el of [calibrateBtn,clearCalibrationBtn,selectBtn,calibrationHelp,document.getElementById("soloNote")])el.hidden=duo;
   if(duo){
-    playBtn.disabled=exportBtn.disabled=!samples.length;
-    scanButton.disabled=marking;
+    playBtn.disabled=exportBtn.disabled=!!editing||(!samples.length&&!keys.length);
+    correctBtn.disabled=marking||preparing;undoBtn.disabled=preparing;
+    if(marking){undoBtn.hidden=true;playBtn.disabled=exportBtn.disabled=true;}
+    scanButton.disabled=marking||!!editing;
     markButton.textContent=marking?"Отменить выбор":"Указать двух людей";
     scanButton.textContent=preparing?"Остановить":samples.length?"Пересчитать":"Рассчитать взгляд";
   }else if(video.readyState>=2)playBtn.disabled=exportBtn.disabled=false;
 }
 function clearDuo(){
+  editing=null;keys=[];correctBtn.textContent="Задать лучи вручную";markButton.disabled=false;
   samples=[];marks=[];marking=false;firstTime=0;
   duoHint.textContent="Выберите двух людей вручную или нажмите «Рассчитать взгляд» для автоматического поиска двух самых крупных лиц. Расчёт начнётся с начала видео.";
 }
 duoButton.onclick=()=>{
   if(preparing||exporting)return;
   pauseSource();resetPass();duo=!duo;
-  if(marking){clearDuo();timeline.disabled=false;}
+  if(marking){marking=false;marks=[];firstTime=0;timeline.disabled=false;manualHint();}
+  if(editing){editing=null;syncEdit();}
   downloadResultBtn.style.display="none";
   if(!duo){faceEl.textContent="Ожидание анализа";gazeEl.textContent="—";}
   else framesEl.textContent=String(samples.length);
@@ -635,7 +688,7 @@ markButton.onclick=()=>{
   if(marking){
     firstTime=video.currentTime;
     duoHint.textContent="Коснитесь первого лица между глазами. Золотой маркер обозначит точку выбора.";
-  }else clearDuo();
+  }else manualHint();
   timeline.disabled=marking;duoControls();paint();
 };
 function markPerson(x,y){
@@ -698,6 +751,7 @@ function readSubject(item,previous){
   return {b,eyes:eyes.map(e=>e.origin),n:good.length,dx,dy};
 }
 function sampleAt(t){
+  if(!preparing && keys.length){const manual=corrected(t);if(manual)return manual;}
   if(t<firstTime||!samples.length)return [null,null];
   const pos=(t-firstTime)*sampleRate,i=Math.floor(pos),f=pos-i;
   const a=samples[i]||samples.at(-1),b=samples[i+1];
@@ -730,11 +784,15 @@ scanButton.onclick=async()=>{
   }
   downloadResultBtn.style.display="none";
   pauseSource();trackingEpoch++;preparing=true;stopScan=false;samples=[];
-  const controls=[duoButton,markButton,playBtn,pauseBtn,exportBtn,timeline,speed,fileInput,chooseVideoBtn,loadUrlBtn];
+  const controls=[duoButton,markButton,correctBtn,undoBtn,playBtn,pauseBtn,exportBtn,timeline,speed,fileInput,chooseVideoBtn,loadUrlBtn];
   controls.forEach(el=>el.disabled=true);duoControls();
   const tracks=[null,null],total=Math.ceil((video.duration-firstTime)*sampleRate);
   let seen=[0,0];
   try{
+    const test=document.createElement("canvas");
+    const gl=test.getContext("webgl2")||test.getContext("webgl");
+    if(!gl)throw Error("WebGL недоступен. Нажмите «Задать лучи вручную».");
+    gl.getExtension?.("WEBGL_lose_context")?.loseContext?.();
     await initModel();if(pending)await pending;
     statusEl.textContent="Идёт расчёт. Не закрывайте страницу. После расчёта воспроизведение не требует повторного анализа.";
     for(let i=0;i<total && !stopScan;i++){
@@ -766,7 +824,7 @@ scanButton.onclick=async()=>{
 };
 function paintDuo(){
   const W=canvas.width,H=canvas.height,T=topH,V=mainH,t=video.currentTime;
-  const row=sampleAt(t);
+  const row=editing?[null,null]:sampleAt(t);
   const label=(s,x,y,color,size=.029,align="left")=>{
     ctx.font="bold "+Math.round(W*size)+"px monospace";ctx.fillStyle=color;
     ctx.textAlign=align;ctx.fillText(s,x,y);
@@ -782,7 +840,8 @@ function paintDuo(){
   label(String(Math.floor(t/60)).padStart(2,"0")+":"+(t%60).toFixed(2).padStart(5,"0"),W*.97,T*.66,"#f1ffff",.036,"right");
   ctx.drawImage(video,0,T,W,V);
   ctx.save();ctx.beginPath();ctx.rect(0,T,W,V);ctx.clip();
-  if(!samples.length)marks.forEach((p,k)=>ring(p.x*W,T+p.y*V,W*.023,colors[k]));
+  if(editing)editing.forEach((p,k)=>ring(p.x*W,T+p.y*V,W*.017,colors[Math.floor(k/2)]));
+  else if(!samples.length&&!keys.length)marks.forEach((p,k)=>ring(p.x*W,T+p.y*V,W*.023,colors[k]));
 
   row.forEach((v,k)=>{
     if(!v||!v.eyes.length)return;
@@ -791,7 +850,7 @@ function paintDuo(){
       const x=o.x,y=T+o.y;
       if(mag<.075){ring(x,y,W*.012,c);continue;}
       const dx=v.dx/mag,dy=v.dy/mag;
-      const len=Math.max(0,Math.min(W*.48,dx>0?(W-x)/dx:dx<0?-x/dx:Infinity,dy>0?(T+V-y)/dy:dy<0?(T-y)/dy:Infinity));
+      const len=Math.max(0,Math.min(v.manual?mag:W*.48,dx>0?(W-x)/dx:dx<0?-x/dx:Infinity,dy>0?(T+V-y)/dy:dy<0?(T-y)/dy:Infinity));
       ctx.lineCap="round";
       ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+len*dx,y+len*dy);
       for(const [w,col] of [[.017,c+"28"],[.007,c],[.002,"#ffffff"]]){
@@ -805,7 +864,7 @@ function paintDuo(){
   const labels=[];
   row.forEach((v,k)=>{
     const x=W*(.025+k*.49),y=T+V+W*.085,w=W*.46,h=W*.296,c=colors[k];
-    const state=!v?"ПОИСК":!v.eyes.length?"ГЛАЗА СКРЫТЫ":!v.n?"ПО ГОЛОВЕ":v.n===1?"ОДИН ГЛАЗ":"ОБА ГЛАЗА";
+    const state=!v?(samples.length?"ПОИСК":"—"):v.manual?"ВРУЧНУЮ":!v.eyes.length?"ГЛАЗА СКРЫТЫ":!v.n?"ПО ГОЛОВЕ":v.n===1?"ОДИН ГЛАЗ":"ОБА ГЛАЗА";
     labels.push(state);
     label("ЛИЦО 0"+(k+1),x,y-W*.025,c,.032);
     ctx.fillStyle="#10252b";ctx.fillRect(x,y,w,h);
@@ -961,11 +1020,12 @@ clearCalibrationBtn.onclick=()=>{
   paint();
 };
 canvas.addEventListener("click",async event=>{
-  if(exporting || preparing || (!marking && !selecting && !calibrationMode))return;
+  if(exporting || preparing || (!editing && !marking && !selecting && !calibrationMode))return;
   const rect=canvas.getBoundingClientRect(),scale=Math.min(rect.width/canvas.width,rect.height/canvas.height);
   const drawnW=canvas.width*scale,drawnH=canvas.height*scale,offsetX=(rect.width-drawnW)/2,offsetY=(rect.height-drawnH)/2;
   const px=(event.clientX-rect.left-offsetX)/drawnW,py=(event.clientY-rect.top-offsetY)/drawnH;
   if(px<0||px>1||py<0||py>1)return;
+  if(duo && editing)return addKeyPoint(px,(py*canvas.height-topH)/mainH);
   if(duo)return markPerson(px,(py*canvas.height-topH)/mainH);
 
   if(selecting){
@@ -1175,7 +1235,7 @@ playBtn.addEventListener("click", async () => {
     return;
   }
   try {
-    if (!landmarker) {
+    if (!duo && !landmarker) {
       // Не заставляем пользователя ждать загрузку MediaPipe: сначала запускаем
       // само видео, а распознавание подключаем параллельно в фоне.
       statusEl.textContent = "Запускаем видео. Подключаем анализ лица в фоне…";
@@ -1189,7 +1249,7 @@ playBtn.addEventListener("click", async () => {
       });
     }
 
-    if(duo && video.currentTime>=video.duration-.01)video.currentTime=firstTime;
+    if(duo && video.currentTime>=video.duration-.01)video.currentTime=keys.length?0:firstTime;
     if(video.ended || video.currentTime<.05){
       if(!duo)resetPass();
       if(video.ended)video.currentTime=0;
@@ -1230,13 +1290,13 @@ exportBtn.addEventListener("click", async () => {
 
   const busy=value=>{
     exporting=value;
-    for(const el of [duoButton,markButton,scanButton,playBtn,pauseBtn,exportBtn,calibrateBtn,clearCalibrationBtn,selectBtn,timeline,speed,chooseVideoBtn,loadUrlBtn,fileInput])el.disabled=value;
-    if(!value)video.playbackRate=Number(speed.value);
+    for(const el of [duoButton,markButton,scanButton,correctBtn,undoBtn,playBtn,pauseBtn,exportBtn,calibrateBtn,clearCalibrationBtn,selectBtn,timeline,speed,chooseVideoBtn,loadUrlBtn,fileInput])el.disabled=value;
+    if(!value){video.playbackRate=Number(speed.value);if(duo)duoControls();}
   };
   busy(true);
   pauseSource();
   // Export must never silently produce a video without analysis overlays.
-  if (!landmarker) {
+  if (!duo && !landmarker) {
     try {
       statusEl.textContent = "Подготавливаем модель анализа перед экспортом…";
       await initModel();
